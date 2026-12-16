@@ -1,0 +1,511 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- This URDF was automatically created by SolidWorks to URDF Exporter! Originally created by Stephen Brawner (brawner@gmail.com) 
+     Commit Version: 1.6.0-4-g7f85cfe  Build Version: 1.6.7995.38578
+     For more information, please see http://wiki.ros.org/sw_urdf_exporter -->
+<robot
+  name="RXR-6FB-V">
+  <link
+    name="base_link">
+    <inertial>
+      <origin
+        xyz="-0.001567 0.000482 0.057387"
+        rpy="0 0 0" />
+      <mass
+        value="1.36" />
+      <inertia
+        ixx="0.001538061"
+        ixy="5.117e-06"
+        ixz="-1.0816e-05"
+        iyy="0.0015157"
+        iyz="2.6121e-05"
+        izz="0.001161949" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://rm_description/meshes/rm_rx75_arm/rm_rx75_right_arm_v/base_link.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.792156862745098 0.819607843137255 0.933333333333333 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://rm_description/meshes/rm_rx75_arm/rm_rx75_right_arm_v/base_link.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <link
+    name="Link1">
+    <inertial>
+      <origin
+        xyz="0.018E-3 -13.67E-3 -10.1E-3"
+        rpy="0 0 0" />
+      <mass
+        value="1.559" />
+      <inertia
+        ixx="2693.824E-6"
+        ixy="-0.293E-6"
+        ixz="2.442E-6"
+        iyy="2324.503E-6"
+        iyz="193.031E-6"
+        izz="1662.437E-6" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://rm_description/meshes/rm_rx75_arm/rm_rx75_right_arm_v/Link1.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.925490196078431 0.925490196078431 0.905882352941176 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 0" />
+      <geometry>
+        <mesh
+          filename="package://rm_description/meshes/rm_rx75_arm/rm_rx75_right_arm_v/Link1.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="J1"
+    type="revolute">
+    <origin
+      xyz="0 0 0.1915"
+      rpy="0 0 0" />
+    <parent
+      link="base_link" />
+    <child
+      link="Link1" />
+    <axis
+      xyz="0 0 1" />
+    <limit
+      lower="-3.0194"
+      upper="3.0194"
+      effort="60"
+      velocity="3.14" />
+  </joint>
+  <link
+    name="Link2">
+    <inertial>
+      <origin
+        xyz="-0.000196999999999991 0.149264028683704 0.00390390344532155"
+        rpy="0 0 0" />
+      <mass
+        value="1.384" />
+      <inertia
+        ixx="0.00672698899999999"
+        ixy="1.60996569956782e-06"
+        ixz="-4.6690118275944e-06"
+        iyy="0.00102815402860369"
+        iyz="0.000750632506042032"
+        izz="0.00667798297139631" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="3.14158530717959 0 0" />
+      <geometry>
+        <mesh
+          filename="package://rm_description/meshes/rm_rx75_arm/rm_rx75_right_arm_v/Link2.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.92549 0.92549 0.90588 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="3.14158530717959 0 0" />
+      <geometry>
+        <mesh
+          filename="package://rm_description/meshes/rm_rx75_arm/rm_rx75_right_arm_v/Link2.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="J2"
+    type="revolute">
+    <origin
+      xyz="0 0 0"
+      rpy="-1.57079265346976 -1.57079265358979 3.14159265346976" />
+    <parent
+      link="Link1" />
+    <child
+      link="Link2" />
+    <axis
+      xyz="0 7.34641020655755e-06 0.999999999973015" />
+    <limit
+      lower="-3.1067"
+      upper="0.6109"
+      effort="60"
+      velocity="3.14" />
+  </joint>
+  <link
+    name="Link3">
+    <inertial>
+      <origin
+        xyz="0.000153917418998824 -0.0156519999999999 0.0112410011310439"
+        rpy="0 0 0" />
+      <mass
+        value="1.117" />
+      <inertia
+        ixx="0.00175636000587932"
+        ixy="4.25782281986954e-06"
+        ixz="-3.97298252641502e-07"
+        iyy="1468.096E-6"
+        iyz="-0.000112002968723313"
+        izz="0.000980232994120682" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="-3.14159265358979 7.34641020661009e-06 -3.14159265358979" />
+      <geometry>
+        <mesh
+          filename="package://rm_description/meshes/rm_rx75_arm/rm_rx75_right_arm_v/Link3.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.925490196078431 0.925490196078431 0.905882352941176 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="-3.14159265358979 7.34641020661009e-06 -3.14159265358979" />
+      <geometry>
+        <mesh
+          filename="package://rm_description/meshes/rm_rx75_arm/rm_rx75_right_arm_v/Link3.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="J3"
+    type="revolute">
+    <origin
+      xyz="0 0.321999999991311 -2.36554408651153e-06"
+      rpy="1.5707963267949 1.5707963267949 0" />
+    <parent
+      link="Link2" />
+    <child
+      link="Link3" />
+    <axis
+      xyz="-7.34641020655755e-06 0 0.999999999973015" />
+    <limit
+      lower="-3.0194"
+      upper="3.0194"
+      effort="30"
+      velocity="3.925" />
+  </joint>
+  <link
+    name="Link4">
+    <inertial>
+      <origin
+        xyz="6.35736300044839e-07 -0.0865369999976648 -4.41099999875608e-06"
+        rpy="0 0 0" />
+      <mass
+        value="0.665" />
+      <inertia
+        ixx="0.00120941599830706"
+        ixy="1.1844419021188e-07"
+        ixz="-8.50819597611498e-09"
+        iyy="0.000332227001692943"
+        iyz="0.000205296999943048"
+        izz="1191.661E-6" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 -3.14158530717959" />
+      <geometry>
+        <mesh
+          filename="package://rm_description/meshes/rm_rx75_arm/rm_rx75_right_arm_v/Link4.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.925490196078431 0.925490196078431 0.905882352941176 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 -3.14158530717959" />
+      <geometry>
+        <mesh
+          filename="package://rm_description/meshes/rm_rx75_arm/rm_rx75_right_arm_v/Link4.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="J4"
+    type="revolute">
+    <origin
+      xyz="0 0 0"
+      rpy="1.5707963267949 0 0" />
+    <parent
+      link="Link3" />
+    <child
+      link="Link4" />
+    <axis
+      xyz="0 0 1" />
+    <limit
+      lower="-2.2689"
+      upper="0.2618"
+      effort="30"
+      velocity="3.925" />
+  </joint>
+  <link
+    name="Link5">
+    <inertial>
+      <origin
+        xyz="-5.92319015829158e-07 0.0147390000000006 0.0806269999978242"
+        rpy="0 0 0" />
+      <mass
+        value="1.13" />
+      <inertia
+        ixx="2343.069E-6"
+        ixy="-5.12594038513658e-08"
+        ixz="2.41932903810471e-08"
+        iyy="1934.377E-6"
+        iyz="0.000443672999635393"
+        izz="1091.67E-6" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="-3.14159265358979 7.34641020661009e-06 -3.14159265358979" />
+      <geometry>
+        <mesh
+          filename="package://rm_description/meshes/rm_rx75_arm/rm_rx75_right_arm_v/Link5.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.529411764705882 0.549019607843137 0.549019607843137 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="-3.14159265358979 7.34641020661009e-06 -3.14159265358979" />
+      <geometry>
+        <mesh
+          filename="package://rm_description/meshes/rm_rx75_arm/rm_rx75_right_arm_v/Link5.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="J5"
+    type="revolute">
+    <origin
+      xyz="2.02393601190661e-06 -0.275499999992566 0"
+      rpy="-1.5707963267949 0 0" />
+    <parent
+      link="Link4" />
+    <child
+      link="Link5" />
+    <axis
+      xyz="-7.34641020655755e-06 0 0.999999999973015" />
+    <limit
+      lower="-3.0194"
+      upper="3.0194"
+      effort="10"
+      velocity="3.925" />
+  </joint>
+  <link
+    name="Link6">
+    <inertial>
+      <origin
+        xyz="-0.0139080074709239 0.0010168978260994 -0.0032449999999999"
+        rpy="0 0 0" />
+      <mass
+        value="0.559" />
+      <inertia
+        ixx="0.000354168005741329"
+        ixy="-3.9051483568136e-07"
+        ixz="2.70690054503056e-05"
+        iyy="0.000288126994258671"
+        iyz="-7.4180114000209e-07"
+        izz="312.487E-6" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 -3.14158530717959" />
+      <geometry>
+        <mesh
+          filename="package://rm_description/meshes/rm_rx75_arm/rm_rx75_right_arm_v/Link6.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.156862745098039 0.156862745098039 0.156862745098039 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="0 0 -3.14158530717959" />
+      <geometry>
+        <mesh
+          filename="package://rm_description/meshes/rm_rx75_arm/rm_rx75_right_arm_v/Link6.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="J6"
+    type="revolute">
+    <origin
+      xyz="0 0 0"
+      rpy="1.5707963267949 -1.5707963267949 0" />
+    <parent
+      link="Link5" />
+    <child
+      link="Link6" />
+    <axis
+      xyz="0 0 1" />
+    <limit
+      lower="-0.9599"
+      upper="0.9599"
+      effort="10"
+      velocity="3.925" />
+  </joint>
+  <link
+    name="Link7">
+    <inertial>
+      <origin
+        xyz="0.0200085215945842 -0.0709998846134496 -0.00430147840583908"
+        rpy="0 0 0" />
+      <mass
+        value="0.483" />
+      <inertia
+        ixx="0.000810993716445607"
+        ixy="0.000155418177628013"
+        ixz="-4.23761145405931e-05"
+        iyy="0.00115280622912595"
+        iyz="0.000132418271645065"
+        izz="0.00164051805442843" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="3.14158530717959 5.39697175838683e-11 7.34641019906057e-06" />
+      <geometry>
+        <mesh
+          filename="package://rm_description/meshes/rm_rx75_arm/rm_rx75_right_arm_v/Link7.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="1 1 1 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="3.14158530717959 5.39697175838683e-11 7.34641019906057e-06" />
+      <geometry>
+        <mesh
+          filename="package://rm_description/meshes/rm_rx75_arm/rm_rx75_right_arm_v/Link7.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="J7"
+    type="revolute">
+    <origin
+      xyz="-0.0154999999995817 -1.13869358201642e-07 0"
+      rpy="-1.57079265331863 1.57079265358979 -3.14159265331863" />
+    <parent
+      link="Link6" />
+    <child
+      link="Link7" />
+    <axis
+      xyz="0 7.34641020666559e-06 0.999999999973014" />
+    <limit
+      lower="-0.6109"
+      upper="1.9024"
+      effort="10"
+      velocity="3.925" />
+  </joint>
+  <link
+    name="Link8">
+    <inertial>
+      <origin
+        xyz="-0.000223514521197399 8.83640631490895E-05 -0.0171573985138972"
+        rpy="0 0 0" />
+      <mass
+        value="0.165822947667674" />
+      <inertia
+        ixx="4.8848746976957E-05"
+        ixy="-9.45914855107049E-08"
+        ixz="3.06193382564701E-07"
+        iyy="4.94605021339589E-05"
+        iyz="8.02677028552643E-09"
+        izz="7.69017076313119E-05" />
+    </inertial>
+    <visual>
+      <origin
+        xyz="0 0 0"
+        rpy="3.14158530717959 -7.34641019906057e-06 5.39694955392633e-11" />
+      <geometry>
+        <mesh
+          filename="package://rm_description/meshes/rm_rx75_arm/rm_rx75_right_arm_v/Link8.STL" />
+      </geometry>
+      <material
+        name="">
+        <color
+          rgba="0.898039215686275 0.917647058823529 0.929411764705882 1" />
+      </material>
+    </visual>
+    <collision>
+      <origin
+        xyz="0 0 0"
+        rpy="3.14158530717959 -7.34641019906057e-06 5.39694955392633e-11" />
+      <geometry>
+        <mesh
+          filename="package://rm_description/meshes/rm_rx75_arm/rm_rx75_right_arm_v/Link8.STL" />
+      </geometry>
+    </collision>
+  </link>
+  <joint
+    name="J8"
+    type="revolute">
+    <origin
+      xyz="8.742228439557e-07 -0.119000004110726 8.74222844801954e-07"
+      rpy="-1.5707963267949 0 0" />
+    <parent
+      link="Link7" />
+    <child
+      link="Link8" />
+    <axis
+      xyz="0 0 1" />
+    <limit
+      lower="0"
+      upper="0"
+      effort="0"
+      velocity="0" />
+  </joint>
+</robot>

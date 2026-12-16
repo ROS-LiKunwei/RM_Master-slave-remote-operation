@@ -1,0 +1,402 @@
+# RM65-6F CANFD 透传主从遥操作方案
+
+本文说明如何使用 `rm_master_slave_teleop`，把 RViz 中的 RM65-6FB 虚拟机械臂作为主臂，
+把通过以太网连接的真实 RM65-6F/6FI 作为从臂，并通过
+`/rm_driver/movej_canfd_cmd` 进行关节位置流式控制。
+
+> **安全警告**
+>
+> `canfd_stream` 是真实机械臂控制模式。解除运行时硬件锁后，拖动 RViz 黄色圆环会让真机运动。
+> 首次测试必须清空工作区、降低运动幅度、让操作员握住物理急停，并确保机械臂不会碰到人员、
+> 桌面、线缆或其他设备。软件停止不能替代物理急停。
+
+## 1. 方案边界
+
+这里的“透传”不是未经检查地转发原始指令。实际链路为：
+
+```text
+真实 RM65 关节反馈 (/joint_states, 约 200 Hz)
+                  │
+                  ├──────────────┐
+                  ▼              ▼
+        RViz 虚拟主臂       rm_teleop_bridge
+        启用时同步真机       安全状态与跟踪误差检查
+                  │              ▲
+                  │ 50 Hz        │
+                  ▼              │
+ /rm_teleop/master/target ───────┘
+                  │
+                  ▼
+      速度/加速度/关节限位/自碰撞限制
+                  │ 50 Hz Jointpos
+                  ▼
+    /rm_driver/movej_canfd_cmd
+                  │
+                  ▼
+              rm_driver
+                  │ TCP/IP
+                  ▼
+             真实 RM65-6F
+```
+
+当前实现是**六关节角映射**，不使用主从基座之间的 TF 做控制计算。因此
+`master/base_link` 与 `base_link` 之间的静态变换只影响 RViz 中两个模型的相对显示，
+不影响 CANFD 关节控制。若以后改为笛卡尔位姿遥操作，则必须标定并使用正确的基座变换。
+
+## 2. 节点与接口
+
+| 组件 | 作用 |
+| --- | --- |
+| `/rm_driver` | 与真实控制器通信，接收 CANFD 关节位置指令 |
+| `/udp_publish_node` | 发布关节、使能、错误、力传感器等 UDP 状态 |
+| `/robot_state_publisher` | 使用真实 `/joint_states` 发布真实机械臂 TF |
+| `/rm_rviz_joint_master` | 在 RViz 创建六个黄色关节圆环，并发布主臂目标 |
+| `/rm_teleop_bridge` | 调用 Ruckig 在线规划，通过安全检查后以默认 50 Hz 发布 CANFD 参考 |
+
+关键接口：
+
+| 接口 | 类型 | 说明 |
+| --- | --- | --- |
+| `/joint_states` | `sensor_msgs/msg/JointState` | 真实关节位置反馈 |
+| `/rm_teleop/master/target` | `sensor_msgs/msg/JointState` | RViz 主臂目标心跳 |
+| `/rm_driver/movej_canfd_cmd` | `rm_ros_interfaces/msg/Jointpos` | 发送给驱动的 CANFD 关节位置流 |
+| `/rm_driver/move_stop_cmd` | `std_msgs/msg/Empty` | 软件停止请求 |
+| `/rm_teleop/set_master_enabled` | `std_srvs/srv/SetBool` | 启用/关闭黄色圆环和目标心跳 |
+| `/rm_teleop/set_hardware_enabled` | `std_srvs/srv/SetBool` | 运行时真机输出锁 |
+| `/rm_teleop/hardware_enabled` | `std_msgs/msg/Bool` | 实际运行时硬件锁状态 |
+| `/rm_teleop/status` | `std_msgs/msg/String` | 当前状态或安全跳闸原因 |
+| **`/rm_teleop/debug_joint_command`** | `sensor_msgs/msg/JointState` | 已通过限速的单周期 CANFD 参考 |
+
+## 3. 当前安全参数
+
+配置文件为 `config/rm65_teleop.yaml`，默认值包括：
+
+- 输出频率：`50 Hz`；
+- 反馈超时：`0.10 s`；
+- 主臂目标超时：`0.20 s`；
+- 最大主从跟踪误差：`0.20 rad`；
+- 关节软件限位额外保留：`0.03 rad`；
+- 关节 1～3 最大速度：`0.20 rad/s`；
+- 关节 4～5 最大速度：`0.25 rad/s`；
+- 关节 6 最大速度：`0.30 rad/s`；
+- 最大加速度：关节 1～3 为 `0.40 rad/s²`，关节 4～5 为 `0.50 rad/s²`，
+  关节 6 为 `0.60 rad/s²`；
+- `canfd_max_jerk`：关节 1～3 为 `2.0 rad/s³`，关节 4～5 为 `2.5 rad/s³`，关节 6 为 `3.0 rad/s³`；
+- `canfd_collision_joint_step_rad`：候选轨迹自碰撞采样按任一关节每段最多移动 `0.03 rad` 估算；
+- `canfd_follow: false`，该值原样写入驱动消息的 `follow` 字段；
+- `enable_force_guard: false`。
+
+以下任一条件出现时，桥接器会撤销运行时硬件使能，并向
+`/rm_driver/move_stop_cmd` 发布一次停止请求：
+
+- `/joint_states` 或主臂目标超时；
+- 任一关节未使能；
+- 关节错误或控制器错误非零；
+- CANFD 跟踪误差超过 `0.20 rad`；
+- Ruckig 求解失败，候选轨迹超出软件关节限位、预检失败或输出点不安全；
+- CANFD 话题不再有唯一发布者和唯一匹配订阅者；
+- 目标触发 SRDF 自碰撞；
+- 启用力保护后，六维力/力矩超过阈值。
+
+格式错误或越软限的主臂目标消息会被丢弃，不刷新目标超时计时。
+新目标从上一个已接受参考的位置、速度和加速度重新规划。参考轨迹先检查关节位置极值和
+离散自碰撞，再按控制周期发一个位置点。对控制器的 CANFD 消息仍为位置指令。
+
+### 当前保护不覆盖的内容
+
+- SRDF 只检查机械臂**自碰撞**，不检查桌面、墙体、人员、线缆和其他环境障碍物；
+- 六维力保护默认关闭，带六维力传感器并不等于自动启用了碰撞保护；
+- 软件 `move_stop_cmd` 不能替代控制柜急停或物理急停；
+- 本方案没有对真实环境做标定，也不保证末端工具与周边设备之间的安全距离。
+
+## 4. 构建
+
+工作空间内应包含独立功能包 `rm_ruckig_otg`，系统需要 `ros-humble-ruckig`。
+不要在 Conda `base` 环境中构建或运行 ROS 2：
+
+```bash
+cd /home/likunwei/rm_ws
+conda deactivate 2>/dev/null || true
+source /opt/ros/humble/setup.bash
+
+colcon build \
+  --packages-select rm_ros_interfaces rm_ruckig_otg rm_master_slave_teleop \
+  --symlink-install
+
+source /home/likunwei/rm_ws/install/setup.bash
+```
+
+可执行不接触真机的单元测试：
+
+```bash
+colcon test --packages-select rm_ruckig_otg rm_master_slave_teleop
+colcon test-result --verbose
+```
+
+## 5. 启动顺序
+
+CANFD 模式必须让桥接器独占 `/rm_driver/movej_canfd_cmd`。不要启动完整的
+`rm_bringup`，因为它会同时启动 `rm_control`，形成第二个控制发布者。
+
+### 终端 1：只启动真实机械臂驱动
+
+```bash
+cd /home/likunwei/rm_ws
+conda deactivate 2>/dev/null || true
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+
+ros2 launch rm_driver rm_65_driver.launch.py
+```
+
+正常日志应包含：
+
+```text
+product_version = RM65-6FI
+controller version : 3
+UDP_Configuration is cycle:5ms,port:8089,...,ip:192.168.1.99
+```
+
+其中 `udp_ip` 必须是电脑有线网卡地址；控制器会把实时 UDP 状态主动发送到该地址。
+
+### 终端 2：发布真实机械臂模型与 TF
+
+```bash
+cd /home/likunwei/rm_ws
+conda deactivate 2>/dev/null || true
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+
+ros2 launch rm_description rm_65_6fb_display.launch.py \
+  use_rviz:=false \
+  use_joint_state_publisher_gui:=false
+```
+
+`base_link has an inertia` 是 KDL 根链接惯量限制警告，不影响关节反馈、TF 或 CANFD 控制。
+
+### 可选终端：连接两棵 TF 树以便 RViz 并排显示
+
+```bash
+source /opt/ros/humble/setup.bash
+source /home/likunwei/rm_ws/install/setup.bash
+
+ros2 run tf2_ros static_transform_publisher \
+  --x 1.0 --y 0.0 --z 0.0 \
+  --roll 0.0 --pitch 0.0 --yaw 0.0 \
+  --frame-id master/base_link \
+  --child-frame-id base_link
+```
+
+该变换只把两个模型在 RViz 中错开 1 m，不参与当前关节控制。
+
+### 终端 3：启动 CANFD 遥操作，但保持运行时锁止
+
+```bash
+cd /home/likunwei/rm_ws
+conda deactivate 2>/dev/null || true
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+
+ros2 launch rm_master_slave_teleop rm65_master_slave.launch.py \
+  output_mode:=canfd_stream \
+  allow_hardware_output:=true
+```
+
+启动后应看到：
+
+```text
+Teleop bridge starts fail-closed: mode=canfd_stream allow_hardware_output=true.
+No motion command sent.
+```
+
+`allow_hardware_output:=true` 只是第一道启动许可。节点启动时
+`/rm_teleop/hardware_enabled` 仍为 `false`，不会发送运动指令。
+
+## 6. 解除锁止前的只读验收
+
+在新的监控终端执行：
+
+```bash
+cd /home/likunwei/rm_ws
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+
+ros2 topic hz /joint_states
+```
+
+按 `Ctrl-C` 结束频率统计后，继续执行：
+
+```bash
+ros2 topic echo /rm_driver/udp_joint_en_flag --once
+ros2 topic echo /rm_driver/udp_joint_error_code --once
+ros2 topic echo /rm_driver/udp_rm_err --once
+
+ros2 param get /rm_teleop_bridge output_mode
+ros2 param get /rm_teleop_bridge allow_hardware_output
+ros2 topic echo /rm_teleop/hardware_enabled --once
+ros2 topic echo /rm_teleop/status --once
+
+ros2 node list | grep rm_control
+ros2 topic info /rm_driver/movej_canfd_cmd --verbose
+```
+
+必须同时满足：
+
+- `/joint_states` 稳定在约 `200 Hz`；
+- 六个 `joint_en_flag` 全为 `true`；
+- 六个 `joint_error` 全为 `0`；
+- `udp_rm_err` 为 `err_len: 0`；
+- `output_mode` 为 `canfd_stream`；
+- `allow_hardware_output` 为 `true`；
+- `/rm_teleop/hardware_enabled` 为 `false`；
+- `/rm_teleop/status` 为 `ready; output_mode=canfd_stream; hardware output locked`；
+- `grep rm_control` 没有输出；
+- CANFD 话题恰好只有一个发布者 `/rm_teleop_bridge` 和一个订阅者 `/rm_driver`。
+
+只要任一条件不满足，就不要解除硬件锁。
+
+## 7. 分阶段测试
+
+### 7.1 先测试 RViz 主臂，保持真机锁止
+
+启用主臂：
+
+```bash
+ros2 service call \
+  /rm_teleop/set_master_enabled \
+  std_srvs/srv/SetBool \
+  "{data: true}"
+```
+
+程序会先把虚拟主臂同步到最新真实关节位置，再显示六个黄色圆环，并以 50 Hz 发布目标心跳。
+确保 RViz 左上角选择了 `Interact`。此时可以确认圆环交互，但因为运行时硬件锁仍为
+`false`，真实机械臂不会运动。
+
+完成后关闭主臂：
+
+```bash
+ros2 service call \
+  /rm_teleop/set_master_enabled \
+  std_srvs/srv/SetBool \
+  "{data: false}"
+```
+
+### 7.2 首次真机 CANFD 测试
+
+执行这一节前必须确认：
+
+1. 机械臂工作空间无人、无障碍物，末端工具和线缆有足够余量；
+2. 物理急停可立即触达，现场有一名操作员专门负责急停；
+3. CANFD 话题仍只有一个发布者；
+4. 确认从臂静止且位于软件限位内。主从模型同步，黄色圆环尚未被拖离真实姿态；
+5. `/rm_teleop/status` 没有错误或 `SAFETY TRIP`。
+
+先启用主臂并再次确认模型没有跳变：
+
+```bash
+ros2 service call \
+  /rm_teleop/set_master_enabled \
+  std_srvs/srv/SetBool \
+  "{data: true}"
+```
+
+然后由现场操作员解除运行时硬件锁：
+
+```bash
+ros2 service call \
+  /rm_teleop/set_hardware_enabled \
+  std_srvs/srv/SetBool \
+  "{data: true}"
+```
+
+成功响应应为：
+
+```text
+hardware output enabled; live target tracking is now active
+```
+
+分别在两个监控终端观察状态与指令频率：
+
+```bash
+ros2 topic echo /rm_teleop/status
+ros2 topic hz /rm_teleop/debug_joint_command
+```
+
+只对单个关节做极小幅、低速拖动，先验证方向和跟随关系；不要第一次就同时拖动多个关节，
+也不要靠近软件限位或环境障碍物。正常工作时 CANFD 指令频率约为 `50 Hz`。
+
+## 8. 正常停止顺序
+
+停止时先锁真机输出，再关闭主臂：
+
+```bash
+ros2 service call \
+  /rm_teleop/set_hardware_enabled \
+  std_srvs/srv/SetBool \
+  "{data: false}"
+
+ros2 service call \
+  /rm_teleop/set_master_enabled \
+  std_srvs/srv/SetBool \
+  "{data: false}"
+```
+
+第一条命令会撤销硬件使能，并在此前确实处于活动状态时请求一次软件停止。确认：
+
+```bash
+ros2 topic echo /rm_teleop/hardware_enabled --once
+ros2 topic echo /rm_teleop/status --once
+```
+
+应得到 `data: false` 和 `hardware output disabled by service`。随后依次用 `Ctrl-C` 停止：
+
+1. `rm_master_slave_teleop`；
+2. 可选静态 TF；
+3. `rm_description`；
+4. 最后停止 `rm_driver`。
+
+紧急情况不要等待 ROS 服务响应，直接使用物理急停。
+
+## 9. 常见问题
+
+### RViz 中 `Real RM65 feedback` 为红色
+
+真实模型使用 `base_link`，虚拟主臂使用 `master/base_link`。两棵 TF 树未连接时，
+真实模型无法转换到 RViz 固定坐标系。运行第 5 节的可选静态变换即可。
+这不影响当前关节空间控制。
+
+### RViz 没有黄色圆环
+
+主臂默认禁用。调用 `/rm_teleop/set_master_enabled` 并传入 `true` 后才创建六个圆环。
+
+### 硬件使能服务返回 `master target is missing or stale`
+
+先启用 RViz 主臂，确认其持续发布 `/rm_teleop/master/target`，再解除硬件锁。
+
+### CANFD 话题出现两个发布者
+
+常见原因是同时运行了完整 `rm_bringup`，其中 `/rm_control` 也会发布
+`/rm_driver/movej_canfd_cmd`。立即保持硬件锁止并关闭完整 bringup；CANFD 模式只保留
+`/rm_teleop_bridge` 一个发布者。
+
+### 状态出现 `SAFETY TRIP`
+
+桥接器已经撤销运行时使能并请求软件停止。不要立即重新使能。先读取完整状态、控制器错误、
+关节错误、使能状态和反馈频率，排除原因后再从只读验收重新开始。
+
+### `/joint_states` 有位置但没有 velocity
+
+当前驱动的标准 `/joint_states` 主要提供关节位置。桥接器根据连续位置反馈估计并滤波速度，
+用于内部监控；这不是驱动原生速度测量值。
+
+## 10. 结论
+
+RM65-6F CANFD 主从方案的关键约束是：
+
+```text
+驱动独占 + 200 Hz 新鲜反馈 + 50 Hz 限速输出
++ 启动许可 + 运行时服务锁 + 主臂心跳
++ 关节使能/错误/限位/自碰撞/跟踪误差检查
+```
+
+只有只读验收全部通过，并由现场操作员明确解除运行时硬件锁后，真机才进入跟随状态。

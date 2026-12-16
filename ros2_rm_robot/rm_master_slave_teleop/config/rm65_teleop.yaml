@@ -1,0 +1,47 @@
+rm_teleop_bridge:
+  ros__parameters:
+    joint_names: [joint1, joint2, joint3, joint4, joint5, joint6]
+    # RM65 limits from rm_description/urdf/rm_65.urdf. Keep a 0.03 rad software margin.
+    lower_limits: [-3.106, -2.2689, -2.356, -3.106, -2.234, -6.28]
+    upper_limits: [3.106, 2.2689, 2.356, 3.106, 2.234, 6.28]
+    # Deliberately conservative teleoperation limits, not the URDF hardware maxima.
+    max_velocity: [0.20, 0.20, 0.20, 0.25, 0.25, 0.30]
+    max_acceleration: [0.40, 0.40, 0.40, 0.50, 0.50, 0.60]
+    # CANFD Ruckig jerk limits (rad/s^3) and maximum joint displacement between preview samples.
+    canfd_max_jerk: [2.0, 2.0, 2.0, 2.5, 2.5, 3.0]
+    canfd_collision_joint_step_rad: 0.03
+    output_mode: dry_run
+    allow_hardware_output: false
+    feedback_topic: /joint_states
+    target_topic: /rm_teleop/master/target
+    action_name: /rm_group_controller/follow_joint_trajectory
+    canfd_topic: /rm_driver/movej_canfd_cmd
+    stop_topic: /rm_driver/move_stop_cmd
+    control_rate: 50.0
+    feedback_timeout: 0.10
+    target_timeout: 0.20
+    joint_limit_margin: 0.03
+    max_tracking_error: 0.20
+    goal_tolerance: 0.03
+    goal_settle_timeout: 3.0
+    trajectory_sample_period: 0.02
+    minimum_trajectory_duration: 0.50
+    velocity_filter_alpha: 0.20
+    canfd_follow: false
+    require_enable_feedback: true
+    require_error_feedback: true
+    enable_force_guard: false
+    max_force: 25.0
+    max_torque: 5.0
+
+rm_rviz_joint_master:
+  ros__parameters:
+    joint_names: [joint1, joint2, joint3, joint4, joint5, joint6]
+    marker_frame: master/base_link
+    feedback_topic: /joint_states
+    master_state_topic: /rm_teleop/master/joint_states
+    target_topic: /rm_teleop/master/target
+    marker_namespace: /rm_teleop/rviz_joint_master
+    command_rate: 50.0
+    feedback_timeout: 0.20
+    master_velocity_limit: 0.40

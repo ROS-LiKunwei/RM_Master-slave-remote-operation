@@ -1,0 +1,44 @@
+planning_plugins:
+  - ompl_interface/OMPLPlanner
+
+planner_configs:
+  RRTConnectkConfigDefault:
+    type: geometric::RRTConnect
+    range: 0.0
+
+  RRTkConfigDefault:
+    type: geometric::RRT
+    range: 0.0
+
+  PRMkConfigDefault:
+    type: geometric::PRM
+
+  RRTstarkConfigDefault:
+    type: geometric::RRTstar
+    range: 0.0
+
+request_adapters: >-
+  default_planner_request_adapters/FixWorkspaceBounds
+  default_planner_request_adapters/FixStartStateBounds
+  default_planner_request_adapters/FixStartStateCollision
+  default_planner_request_adapters/FixStartStatePathConstraints
+  default_planner_request_adapters/AddTimeOptimalParameterization
+  default_planner_request_adapters/ResolveConstraintFrames
+
+rm_group:
+  default_planner_config: RRTConnectkConfigDefault  # 设置默认规划器
+  planner_configs:
+    - RRTConnectkConfigDefault
+    - RRTkConfigDefault
+    - PRMkConfigDefault
+    - RRTstarkConfigDefault
+
+  projection_evaluator: link(link6)
+  longest_valid_segment_fraction: 0.005
+
+  RRTConnectkConfigDefault:
+    goal_bias: 0.1  # 偏向目标的概率
+
+  RRTstarkConfigDefault:
+    goal_bias: 0.1
+    delay_collision_checking: 1
