@@ -1,0 +1,16 @@
+{
+    "python.autoComplete.extraPaths": [
+        "/home/likunwei/rm_ws/install/rm_bringup/local/lib/python3.10/dist-packages",
+        "/home/likunwei/rm_ws/install/rm_ros_interfaces/local/lib/python3.10/dist-packages",
+        "/home/likunwei/rm_ws/install/rm_description/local/lib/python3.10/dist-packages",
+        "/opt/ros/humble/lib/python3.10/site-packages",
+        "/opt/ros/humble/local/lib/python3.10/dist-packages"
+    ],
+    "python.analysis.extraPaths": [
+        "/home/likunwei/rm_ws/install/rm_bringup/local/lib/python3.10/dist-packages",
+        "/home/likunwei/rm_ws/install/rm_ros_interfaces/local/lib/python3.10/dist-packages",
+        "/home/likunwei/rm_ws/install/rm_description/local/lib/python3.10/dist-packages",
+        "/opt/ros/humble/lib/python3.10/site-packages",
+        "/opt/ros/humble/local/lib/python3.10/dist-packages"
+    ]
+}

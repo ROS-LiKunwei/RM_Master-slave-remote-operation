@@ -1,3 +1,11 @@
+// RM65 主从遥操作安全桥接节点。
+//
+// 数据流：RViz 主臂目标 + 真实从臂反馈 -> 限位/超时/碰撞/控制器状态检查
+//          -> dry_run 调试轨迹、FollowJointTrajectory 或 CANFD 流式指令。
+//
+// 节点采用 fail-closed 策略：启动时硬件输出必定为锁定状态。非 dry_run 模式还必须
+// 同时满足 launch 许可 allow_hardware_output=true、运行时服务使能和全部安全条件。
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -35,9 +43,11 @@
 namespace rm_master_slave_teleop
 {
 
+// 该类只负责桥接和安全门控；轨迹插值、限速步进等通用算法位于 teleop_core。
 class TeleopBridge final : public rclcpp::Node
 {
 public:
+  // 为较长的 ROS Action/服务类型建立别名，便于后续声明客户端与回调。
   using FollowJointTrajectory = control_msgs::action::FollowJointTrajectory;
   using GoalHandle = rclcpp_action::ClientGoalHandle<FollowJointTrajectory>;
   using SetBool = std_srvs::srv::SetBool;
@@ -45,6 +55,7 @@ public:
   TeleopBridge()
   : Node("rm_teleop_bridge")
   {
+    // 所有关节数组都使用固定的六轴顺序；JointState 输入会按名称重排到该顺序。
     const auto name_values = declare_parameter<std::vector<std::string>>(
       "joint_names", {"joint1", "joint2", "joint3", "joint4", "joint5", "joint6"});
     if (name_values.size() != kJointCount) {
@@ -52,6 +63,7 @@ public:
     }
     std::copy(name_values.begin(), name_values.end(), joint_names_.begin());
 
+    // 位置上下限以及遥操作使用的速度、加速度限制。默认值也可由 YAML 覆盖。
     limits_.lower = array_parameter(
       "lower_limits", {-3.106, -2.2689, -2.356, -3.106, -2.234, -6.28});
     limits_.upper = array_parameter(
@@ -62,6 +74,7 @@ public:
       "max_acceleration", {0.40, 0.40, 0.40, 0.50, 0.50, 0.60});
     validate_limits();
 
+    // 三种输出后端：只计算不输出、轨迹 Action、CANFD 周期流式指令。
     output_mode_ = declare_parameter<std::string>("output_mode", "dry_run");
     if (output_mode_ != "dry_run" && output_mode_ != "trajectory_action" &&
       output_mode_ != "canfd_stream")
@@ -69,7 +82,11 @@ public:
       throw std::runtime_error(
               "output_mode must be dry_run, trajectory_action, or canfd_stream");
     }
+    // 第一层硬件互锁。即使为 true，hardware_enabled_ 启动时仍是 false，
+    // 必须再显式调用 /rm_teleop/set_hardware_enabled 才可能解锁。
     allow_hardware_output_ = declare_parameter<bool>("allow_hardware_output", false);
+
+    // 后端端点、控制周期及所有运行时安全阈值。
     action_name_ = declare_parameter<std::string>(
       "action_name", "/rm_group_controller/follow_joint_trajectory");
     canfd_topic_ = declare_parameter<std::string>(
@@ -84,6 +101,7 @@ public:
     joint_limit_margin_ = declare_parameter<double>("joint_limit_margin", 0.03);
     max_tracking_error_ = declare_parameter<double>("max_tracking_error", 0.20);
     goal_tolerance_ = declare_parameter<double>("goal_tolerance", 0.03);
+    // trajectory_action 收到 Action 成功结果后，等待实测关节位置进入目标容差的时限（秒）。
     goal_settle_timeout_s_ = declare_parameter<double>("goal_settle_timeout", 3.0);
     trajectory_sample_period_s_ = declare_parameter<double>("trajectory_sample_period", 0.02);
     minimum_trajectory_duration_s_ =
@@ -103,8 +121,10 @@ public:
       throw std::runtime_error("invalid teleoperation safety parameter");
     }
 
+    // 从 launch 传入的 URDF/SRDF 建立自碰撞模型；模型无效时拒绝启动节点。
     initialize_collision_model();
 
+    // 调试话题始终可用；transient_local 让后加入的观察者也能读到最近状态。
     debug_trajectory_publisher_ = create_publisher<trajectory_msgs::msg::JointTrajectory>(
       "/rm_teleop/debug_trajectory", rclcpp::QoS(1).reliable());
     debug_command_publisher_ = create_publisher<sensor_msgs::msg::JointState>(
@@ -114,20 +134,23 @@ public:
     enabled_publisher_ = create_publisher<std_msgs::msg::Bool>(
       "/rm_teleop/hardware_enabled", rclcpp::QoS(1).reliable().transient_local());
 
-    // Creating these ROS interfaces is harmless. No hardware command is published unless both
-    // allow_hardware_output=true and the enable service has succeeded.
+    // 创建硬件相关 ROS 接口本身不会发送运动指令；只有通过双重互锁和安全检查后，
+    // update() 才会向 Action 或 CANFD 后端输出。
     canfd_publisher_ = create_publisher<rm_ros_interfaces::msg::Jointpos>(
       canfd_topic_, rclcpp::QoS(1).reliable());
     stop_publisher_ = create_publisher<std_msgs::msg::Empty>(
       stop_topic_, rclcpp::QoS(1).reliable());
     action_client_ = rclcpp_action::create_client<FollowJointTrajectory>(this, action_name_);
 
+    // 主数据输入：真实六轴反馈和 RViz 虚拟主臂目标。
     feedback_subscription_ = create_subscription<sensor_msgs::msg::JointState>(
       feedback_topic_, rclcpp::QoS(20).reliable(),
       std::bind(&TeleopBridge::on_feedback, this, std::placeholders::_1));
     target_subscription_ = create_subscription<sensor_msgs::msg::JointState>(
       target_topic_, rclcpp::QoS(1).reliable(),
       std::bind(&TeleopBridge::on_target, this, std::placeholders::_1));
+
+    // 控制器健康输入：关节错误、系统错误、关节使能状态和可选六维力传感器。
     joint_error_subscription_ = create_subscription<rm_ros_interfaces::msg::Jointerrorcode>(
       "/rm_driver/udp_joint_error_code", rclcpp::QoS(10),
       std::bind(&TeleopBridge::on_joint_error, this, std::placeholders::_1));
@@ -141,11 +164,13 @@ public:
       "/rm_driver/udp_six_force", rclcpp::SensorDataQoS(),
       std::bind(&TeleopBridge::on_force, this, std::placeholders::_1));
 
+    // 第二层硬件互锁：运行时服务。每次节点重启都会恢复为 hardware_enabled_=false。
     enable_service_ = create_service<SetBool>(
       "/rm_teleop/set_hardware_enabled",
       std::bind(&TeleopBridge::set_hardware_enabled, this, std::placeholders::_1,
       std::placeholders::_2));
 
+    // 单一控制定时器按 control_rate_hz_ 驱动三种后端的状态机。
     timer_ = create_wall_timer(
       std::chrono::duration<double>(1.0 / control_rate_hz_),
       std::bind(&TeleopBridge::update, this));
@@ -159,6 +184,7 @@ public:
   }
 
 private:
+  // 读取必须正好包含六个元素的数组参数，并转为固定长度 JointVector。
   JointVector array_parameter(
     const std::string & name, const std::vector<double> & defaults)
   {
@@ -171,6 +197,7 @@ private:
     return result;
   }
 
+  // 节点启动时一次性验证位置区间和速度/加速度上限的数值合法性。
   void validate_limits() const
   {
     for (std::size_t i = 0; i < kJointCount; ++i) {
@@ -183,6 +210,7 @@ private:
     }
   }
 
+  // 解析 URDF/SRDF，并取得 SRDF 中固定的 rm_group 六轴规划组。
   void initialize_collision_model()
   {
     const auto description = declare_parameter<std::string>("robot_description", "");
@@ -205,6 +233,8 @@ private:
     collision_state_->setToDefaultValues();
   }
 
+  // 检查一个六轴位置的机器人自碰撞，并记录首个碰撞连杆对作为锁止原因。
+  // 这里不包含环境障碍物；允许碰撞对由 SRDF 决定。
   bool collision_free(const JointVector & position)
   {
     std::vector<double> values(position.begin(), position.end());
@@ -227,6 +257,7 @@ private:
     return false;
   }
 
+  // 对生成轨迹的每个离散采样点执行自碰撞检查，而不只检查终点。
   bool trajectory_collision_free(const trajectory_msgs::msg::JointTrajectory & trajectory)
   {
     for (const auto & point : trajectory.points) {
@@ -243,6 +274,7 @@ private:
     return true;
   }
 
+  // 真实从臂反馈回调：解码六轴位置，并通过一阶低通滤波估算反馈速度。
   void on_feedback(const sensor_msgs::msg::JointState::SharedPtr message)
   {
     JointVector position{};
@@ -264,6 +296,7 @@ private:
     measured_position_ = position;
     last_feedback_time_ = stamp;
     have_feedback_ = true;
+    // CANFD 内部限速状态首次从实测姿态初始化，避免从全零位置起步。
     if (!stream_state_.initialized) {
       stream_state_.position = measured_position_;
       stream_state_.velocity.fill(0.0);
@@ -271,9 +304,12 @@ private:
     }
   }
 
+  // RViz 主臂目标回调：先检查消息、软件限位和自碰撞，再更新目标序号。
   void on_target(const sensor_msgs::msg::JointState::SharedPtr message)
   {
     JointVector position{};
+    // 检查目标消息中的六轴关节名和位置，并拒绝缺失、重复或非有限值。
+    // 目标必须位于配置的关节限位内，并保留 joint_limit_margin_（默认 0.03 rad）。
     if (!decode_joint_state(*message, joint_names_, position) ||
       !finite_and_within_limits(position, limits_, joint_limit_margin_))
     {
@@ -281,6 +317,7 @@ private:
         get_logger(), *get_clock(), 1000, "Rejected malformed or out-of-limit master target");
       return;
     }
+    // 检查目标本身不发生 SRDF 自碰撞
     if (!collision_free(position)) {
       RCLCPP_ERROR_THROTTLE(
         get_logger(), *get_clock(), 1000, "Rejected master target: %s", last_block_reason_.c_str());
@@ -294,12 +331,15 @@ private:
     last_target_time_ = now();
     have_target_ = true;
     if (changed) {
+      // 目标序号使 dry_run/Action 只处理真正变化过的新目标。
       target_sequence_++;
     }
   }
 
+  // 以下三个控制器状态回调在硬件已使能时发现故障，会立即触发 trip()。
   void on_joint_error(const rm_ros_interfaces::msg::Jointerrorcode::SharedPtr message)
   {
+    // 任一 joint_error != 0：活动状态下跳闸
     have_joint_error_feedback_ = true;
     joint_error_ok_ = message->joint_error.size() >= kJointCount &&
       std::all_of(message->joint_error.begin(), message->joint_error.end(),
@@ -311,6 +351,7 @@ private:
 
   void on_rm_error(const rm_ros_interfaces::msg::Rmerr::SharedPtr message)
   {
+    // udp_rm_err 报告非零错误：活动状态下跳闸
     have_rm_error_feedback_ = true;
     rm_error_ok_ = message->err_len == 0 ||
       std::all_of(message->err.begin(), message->err.end(),
@@ -322,6 +363,7 @@ private:
 
   void on_joint_enable(const rm_ros_interfaces::msg::Jointenflag::SharedPtr message)
   {
+    // 任一关节未使能：活动状态下跳闸
     have_enable_feedback_ = true;
     joint_enable_ok_ = message->joint_en_flag.size() >= kJointCount &&
       std::all_of(message->joint_en_flag.begin(), message->joint_en_flag.begin() + kJointCount,
@@ -333,6 +375,7 @@ private:
 
   void on_force(const rm_ros_interfaces::msg::Sixforce::SharedPtr message)
   {
+    // 六维力保护默认关闭；启用后分别计算力和力矩三轴向量的模长，超阈值后跳闸
     if (!enable_force_guard_) {
       return;
     }
@@ -347,6 +390,7 @@ private:
     }
   }
 
+  // “新鲜”表示已经收到过数据，并且数据年龄未超过配置的超时阈值。
   bool feedback_fresh() const
   {
     return have_feedback_ && (now() - last_feedback_time_).seconds() <= feedback_timeout_s_;
@@ -357,26 +401,32 @@ private:
     return have_target_ && (now() - last_target_time_).seconds() <= target_timeout_s_;
   }
 
+  // 汇总每个控制周期和服务解锁前都必须成立的安全前置条件。
   bool safety_ready(std::string & reason) const
   {
+    // 1. 最近一次接受的反馈未超过 feedback_timeout 配置时限（默认 0.10 s）。
     if (!feedback_fresh()) {
       reason = "joint feedback is missing or stale";
       return false;
     }
+    // 2. 最近一次接受的主臂目标未超过 target_timeout 配置时限（默认 0.20 s）。
     if (!target_fresh()) {
       reason = "master target is missing or stale";
       return false;
     }
+    // 3. 若 require_enable_feedback 为 true，要求已收到反馈且六个关节全部使能。
     if (require_enable_feedback_ && (!have_enable_feedback_ || !joint_enable_ok_)) {
       reason = "joint enable feedback is missing or not all enabled";
       return false;
     }
+    // 4. 若 require_error_feedback 为 true，要求已收到两类错误反馈且最近一次均无故障。
     if (require_error_feedback_ &&
       (!have_joint_error_feedback_ || !have_rm_error_feedback_ || !joint_error_ok_ || !rm_error_ok_))
     {
       reason = "controller error feedback is missing or reports a fault";
       return false;
     }
+    // 5. 真实测量位置仍在配置关节限位内。
     if (!finite_and_within_limits(measured_position_, limits_)) {
       reason = "measured position is outside configured limits";
       return false;
@@ -384,10 +434,12 @@ private:
     return true;
   }
 
+  // 运行时硬件互锁服务。启用时依次检查输出模式、启动许可、安全状态和后端可用性。
   void set_hardware_enabled(
     const std::shared_ptr<SetBool::Request> request,
     std::shared_ptr<SetBool::Response> response)
   {
+    // 禁用请求直接撤销使能。如果此前已使能，则请求停止。
     if (!request->data) {
       const bool was_enabled = hardware_enabled_;
       hardware_enabled_ = false;
@@ -398,11 +450,13 @@ private:
       response->message = "hardware output disabled; stop requested if it had been active";
       return;
     }
+    // dry_run 永远拒绝解锁
     if (output_mode_ == "dry_run") {
       response->success = false;
       response->message = "dry_run can never enable hardware output";
       return;
     }
+    // launch 参数 allow_hardware_output 为 false 时拒绝解锁
     if (!allow_hardware_output_) {
       response->success = false;
       response->message = "launch parameter allow_hardware_output is false";
@@ -414,6 +468,7 @@ private:
       response->message = "cannot enable: " + reason;
       return;
     }
+    // trajectory_action 要求已发现 FollowJointTrajectory Action server。
     if (output_mode_ == "trajectory_action" && !action_client_->wait_for_action_server(
         std::chrono::seconds(0)))
     {
@@ -421,11 +476,13 @@ private:
       response->message = "FollowJointTrajectory action server is unavailable";
       return;
     }
+    // canfd_stream 模式要求 movej_canfd_cmd 有订阅者
     if (output_mode_ == "canfd_stream" && canfd_publisher_->get_subscription_count() == 0) {
       response->success = false;
       response->message = "movej_canfd_cmd has no subscriber";
       return;
     }
+    // 以解锁时的实测位置和零参考速度初始化 CANFD 流式状态。
     stream_state_.position = measured_position_;
     stream_state_.velocity.fill(0.0);
     stream_state_.initialized = true;
@@ -437,6 +494,7 @@ private:
     response->message = "hardware output enabled; live target tracking is now active";
   }
 
+  // 控制定时器总入口。dry_run 不依赖硬件使能；两个真机后端只有在运行时解锁后执行。
   void update()
   {
     if (output_mode_ == "dry_run") {
@@ -458,6 +516,7 @@ private:
     }
   }
 
+  // 调用 teleop_core 生成满足速度/加速度限制的平滑六轴轨迹，并加当前时间戳。
   trajectory_msgs::msg::JointTrajectory build_trajectory(
     const JointVector & start, const JointVector & goal)
   {
@@ -469,18 +528,23 @@ private:
     return trajectory;
   }
 
+  // 离线后端：每个新目标只生成、碰撞检查并发布调试轨迹，绝不输出硬件命令。
   void update_dry_run()
   {
+    // 真实反馈新鲜 & 至少收到一个主臂目标 & 目标序列相对上次调试输出有变化
     if (!feedback_fresh() || !have_target_ || target_sequence_ == last_debug_target_sequence_) {
       return;
     }
     try {
+      // 从当前真实位置到最新目标生成完整平滑轨迹
       auto trajectory = build_trajectory(measured_position_, target_position_);
+      // 逐点做自碰撞检查
       if (!trajectory_collision_free(trajectory)) {
         publish_status("dry-run trajectory blocked: " + last_block_reason_);
         last_debug_target_sequence_ = target_sequence_;
         return;
       }
+      // 发布调试轨迹 /rm_teleop/debug_trajectory
       debug_trajectory_publisher_->publish(trajectory);
       last_debug_target_sequence_ = target_sequence_;
       publish_status("dry-run trajectory generated; no hardware command sent");
@@ -490,15 +554,18 @@ private:
     }
   }
 
+  // Action 后端采用串行目标策略：上一个目标未结束/未收敛时不发送新 Goal。
   void update_action()
   {
     if (action_active_) {
       return;
     }
     if (waiting_for_settle_) {
+      // Action 返回成功只表示控制器完成处理；还需等待真实反馈进入目标容差。
       if (max_abs_error(measured_position_, last_goal_position_) <= goal_tolerance_) {
         waiting_for_settle_ = false;
       } else if ((now() - action_result_time_).seconds() > goal_settle_timeout_s_) {
+        // Action 成功后超过配置时限（默认 3.0 s）仍未进入位置容差则跳闸。
         trip("trajectory action finished sending but feedback did not settle");
       } else {
         return;
@@ -509,7 +576,9 @@ private:
     {
       return;
     }
+    // 到位后，如果存在更新的主臂目标，再生成下一条完整轨迹
     auto trajectory = build_trajectory(measured_position_, target_position_);
+    // 整条轨迹逐点通过自碰撞检查后才发送
     if (!trajectory_collision_free(trajectory)) {
       trip("trajectory collision check failed: " + last_block_reason_);
       return;
@@ -519,6 +588,7 @@ private:
     goal.trajectory = trajectory;
     rclcpp_action::Client<FollowJointTrajectory>::SendGoalOptions options;
     options.goal_response_callback = [this](GoalHandle::SharedPtr handle) {
+        // Action server 拒绝 Goal 时立即撤销硬件使能。
         if (!handle) {
           action_active_ = false;
           trip("FollowJointTrajectory goal was rejected");
@@ -533,6 +603,7 @@ private:
           trip("FollowJointTrajectory did not succeed");
           return;
         }
+        // 成功结果后进入反馈收敛阶段，而不是立刻发送下一个目标。
         action_result_time_ = now();
         waiting_for_settle_ = true;
       };
@@ -543,27 +614,35 @@ private:
     publish_status("FollowJointTrajectory goal sent");
   }
 
+  // CANFD 后端：每个控制周期只向目标推进一个受速度/加速度限制的离散步长。
   void update_canfd()
   {
+    // 生成新参考前比较实测位置与上一周期参考。任一关节的绝对误差超过
+    // max_tracking_error_（默认 0.20 rad）即跳闸。
     if (max_abs_error(measured_position_, stream_state_.position) > max_tracking_error_) {
       trip("CANFD tracking error exceeded limit");
       return;
     }
     const double dt = 1.0 / control_rate_hz_;
+    // 生成下一周期位置
     const auto next = stream_step(target_position_, limits_, dt, stream_state_);
+    // 每个即将下发的参考点仍需再次通过软件限位和自碰撞检查
     if (!finite_and_within_limits(next, limits_, joint_limit_margin_) || !collision_free(next)) {
       trip("CANFD setpoint blocked: " + last_block_reason_);
       return;
     }
+    // 发布调试关节指令
     publish_debug_command(next);
     rm_ros_interfaces::msg::Jointpos command;
     command.joint.assign(next.begin(), next.end());
     command.follow = canfd_follow_;
     command.expand = 0.0f;
     command.dof = 6;
+    // 发布 rm_ros_interfaces/msg/Jointpos。
     canfd_publisher_->publish(command);
   }
 
+  // 镜像发布实际生成的 CANFD 参考，便于只读观测和离线分析。
   void publish_debug_command(const JointVector & position)
   {
     sensor_msgs::msg::JointState message;
@@ -574,6 +653,7 @@ private:
     debug_command_publisher_->publish(message);
   }
 
+  // 统一安全跳闸入口：撤销运行时使能、取消活动 Action、请求硬件停止并发布原因。
   void trip(const std::string & reason)
   {
     if (!hardware_enabled_) {
@@ -587,6 +667,7 @@ private:
     RCLCPP_ERROR(get_logger(), "SAFETY TRIP: %s", reason.c_str());
   }
 
+  // 清理 Action 状态；仅在此前确实活动且不是 dry_run 时发布一次 stop 请求。
   void cancel_and_stop(bool request_hardware_stop)
   {
     if (active_goal_) {
@@ -600,6 +681,7 @@ private:
     }
   }
 
+  // 状态和硬件使能话题都使用 transient_local QoS，保存最近一次发布值。
   void publish_status(const std::string & text)
   {
     std_msgs::msg::String message;
@@ -614,6 +696,7 @@ private:
     enabled_publisher_->publish(message);
   }
 
+  // --------------------------- 配置参数 ---------------------------
   JointNames joint_names_{};
   Limits limits_{};
   std::string output_mode_;
@@ -641,6 +724,7 @@ private:
   double max_force_n_{25.0};
   double max_torque_nm_{5.0};
 
+  // ---------------------- 反馈、目标与状态机状态 -------------------
   JointVector measured_position_{};
   JointVector measured_velocity_{};
   JointVector target_position_{};
@@ -664,11 +748,13 @@ private:
   rclcpp::Time action_result_time_{0, 0, RCL_ROS_TIME};
   std::string last_block_reason_;
 
+  // -------------------------- MoveIt 模型 -------------------------
   moveit::core::RobotModelPtr robot_model_;
   const moveit::core::JointModelGroup * joint_model_group_{nullptr};
   planning_scene::PlanningScenePtr collision_scene_;
   std::unique_ptr<moveit::core::RobotState> collision_state_;
 
+  // ------------------------- ROS 通信对象 -------------------------
   rclcpp_action::Client<FollowJointTrajectory>::SharedPtr action_client_;
   GoalHandle::SharedPtr active_goal_;
   rclcpp::Publisher<rm_ros_interfaces::msg::Jointpos>::SharedPtr canfd_publisher_;
@@ -691,6 +777,7 @@ private:
 
 }  // namespace rm_master_slave_teleop
 
+// ROS 2 进程入口：单线程 spin 顺序执行订阅、服务、Action 和定时器回调。
 int main(int argc, char ** argv)
 {
   rclcpp::init(argc, argv);

@@ -1,0 +1,27 @@
+{
+  "configurations": [
+    {
+      "browse": {
+        "databaseFilename": "${default}",
+        "limitSymbolsToIncludedHeaders": false
+      },
+      "includePath": [
+        "/home/likunwei/rm_ws/install/rm_moveit2/include/**",
+        "/home/likunwei/rm_ws/install/rm_master_slave_teleop/include/**",
+        "/home/likunwei/rm_ws/install/rm_ros_interfaces/include/**",
+        "/opt/ros/humble/include/**",
+        "/home/likunwei/rm_ws/src/ros2_rm_robot/rm_control/include/**",
+        "/home/likunwei/rm_ws/src/ros2_rm_robot/rm_driver/include/**",
+        "/home/likunwei/rm_ws/src/ros2_rm_robot/rm_master_slave_teleop/include/**",
+        "/home/likunwei/rm_ws/src/ros2_rm_robot/rm_moveit2/include/**",
+        "/usr/include/**"
+      ],
+      "name": "ROS",
+      "intelliSenseMode": "gcc-x64",
+      "compilerPath": "/usr/bin/gcc",
+      "cStandard": "gnu11",
+      "cppStandard": "c++17"
+    }
+  ],
+  "version": 4
+}
