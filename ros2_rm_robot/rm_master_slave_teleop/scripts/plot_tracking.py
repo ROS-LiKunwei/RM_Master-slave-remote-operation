@@ -173,6 +173,188 @@ def report(samples, events, output, max_gap, enabled_only):
         writer.writerows(metrics)
 
 
+def read_reference_state(log):
+    rows = []
+    with log.open(newline="", encoding="utf-8") as source:
+        for row in csv.DictReader(source):
+            if row["stream"] != "reference" or not row.get("otg_time_s"):
+                continue
+            values = [float(row[key]) for key in
+                      ("t_s", "otg_time_s", *(f"v{i}" for i in range(1, 7)),
+                       *(f"a{i}" for i in range(1, 7)))]
+            if not np.isfinite(values).all():
+                raise ValueError("non-finite OTG reference state")
+            rows.append(values)
+    return np.asarray(rows, dtype=float).reshape(-1, 14)
+
+
+def estimate_motion(actual, window_s, max_gap):
+    # Evaluate derivatives at the center of a cubic least-squares window.
+    # A uniform grid suppresses receive jitter and leaves gaps without estimates.
+    dt = float(np.median(np.diff(actual[:, 0])))
+    half = max(2, round(window_s / (2 * dt)))
+    times = np.arange(actual[0, 0], actual[-1, 0], dt)
+    width = 2 * half + 1
+    if len(times) < width:
+        raise ValueError("feedback interval is too short for derivative estimation")
+    position = interpolate(actual, times, max_gap)
+    offsets = np.arange(-half, half + 1) / half
+    design = np.polynomial.polynomial.polyvander(offsets, 3)
+    factors = np.array([1, 2, 6]) / (half * dt) ** np.arange(1, 4)
+    weights = np.linalg.pinv(design)[1:] * factors[:, None]
+    windows = np.lib.stride_tricks.sliding_window_view(position, width, axis=0)
+    derivatives = (windows @ weights.T).transpose(2, 0, 1)
+    return times[half:-half], derivatives, width, dt
+
+
+def settling_time(times, within, segment_start):
+    if len(times) < 2 or not within[-1]:
+        return ""
+    bad = np.flatnonzero(~within)
+    first = bad[-1] + 1 if len(bad) else 0
+    if times[-1] - times[first] < 0.15:
+        return ""
+    return times[first] - segment_start
+
+
+def validation_report(log, samples, events, output, window_s, cycle_s):
+    recorded_end = min(samples[stream][-1, 0] for stream in STREAMS if len(samples[stream]))
+    active = list(active_intervals(events, recorded_end))
+    if len(active) != 1:
+        raise ValueError("validation requires one hardware-enabled interval per recording")
+    start, end = active[0]
+    end = min(end, recorded_end)
+    if len(samples["reference"]) < 2:
+        raise ValueError("validation requires OTG reference recording")
+    target = samples["target"]
+    changes = np.flatnonzero(np.max(np.abs(np.diff(target[:, 1:], axis=0)), axis=1) > 1e-5) + 1
+    changes = changes[(target[changes, 0] >= start) & (target[changes, 0] < end)]
+    if len(changes) != 3:
+        raise ValueError(f"expected three waypoint changes in the enabled interval, got {len(changes)}")
+    origin = target[changes[0], 0]
+    if end - target[changes[-1], 0] < 2.3:
+        raise ValueError("final hold is incomplete")
+    end = min(end, target[changes[-1], 0] + 2.5)
+    bounds = [*target[changes, 0], end]
+
+    reference = read_reference_state(log)
+    reference = reference[(reference[:, 0] >= start) & (reference[:, 0] < end)]
+    if len(reference) < 2:
+        raise ValueError("record with record_reference_state:=true for exact reference velocity and acceleration")
+    ref_q = samples["reference"]
+    actual = samples["actual"]
+    actual = actual[(actual[:, 0] >= start) & (actual[:, 0] < end)]
+    if len(actual) < 2:
+        raise ValueError("insufficient feedback in the enabled interval")
+    actual_t = actual[:, 0]
+    gap = 0.025
+    ref_at_actual = interpolate(ref_q, actual_t, gap)
+    actual_deriv_t, actual_deriv, width, dt = estimate_motion(actual, window_s, gap)
+    ref_jerk = np.full_like(reference[:, 8:14], np.nan)
+    ref_steps = np.diff(reference[:, 1])
+    consecutive = np.isclose(ref_steps, cycle_s, rtol=0, atol=2e-9)
+    ref_jerk[1:] = np.where(consecutive[:, None], np.diff(reference[:, 8:14], axis=0) / cycle_s, np.nan)
+    if not consecutive.any():
+        raise ValueError("no consecutive OTG samples at --otg-cycle; check the configured control rate")
+    ref_deriv = (reference[:, 2:8], reference[:, 8:14], ref_jerk)
+    ref_jerk_t = reference[:, 0] - cycle_s / 2
+    ref_deriv_t = (reference[:, 0], reference[:, 0], ref_jerk_t)
+
+    def peak(values):
+        finite = np.abs(values[np.isfinite(values)])
+        return np.max(finite) if len(finite) else ""
+
+    rows = []
+    synchronization = []
+    for segment, (left, right, index) in enumerate(zip(bounds, bounds[1:], changes), start=1):
+        goal = target[index, 1:]
+        in_segment = (actual_t >= left) & (actual_t < right)
+        actual_kin = (actual_deriv_t >= left) & (actual_deriv_t < right)
+        ref_pos = (ref_q[:, 0] >= left) & (ref_q[:, 0] < right)
+        settle_ref, settle_actual = [], []
+        for i, joint in enumerate(JOINTS):
+            q_error = actual[in_segment, i + 1] - goal[i]
+            ref_error = actual[in_segment, i + 1] - ref_at_actual[in_segment, i]
+            valid_ref_error = ref_error[np.isfinite(ref_error)]
+            reference_arrival = settling_time(
+                ref_q[ref_pos, 0], np.abs(ref_q[ref_pos, i + 1] - goal[i]) <= 0.001, left)
+            actual_arrival = settling_time(
+                actual_t[in_segment], np.abs(q_error) <= 0.01, left)
+            settle_ref.append(reference_arrival)
+            settle_actual.append(actual_arrival)
+            rows.append((segment, joint, goal[i], len(q_error), len(valid_ref_error),
+                         np.sqrt(np.mean(q_error ** 2)) if len(q_error) else "", peak(q_error),
+                         np.sqrt(np.mean(valid_ref_error ** 2)) if len(valid_ref_error) else "",
+                         peak(ref_error), reference_arrival, actual_arrival,
+                         *(peak(data[(t >= left) & (t < right), i])
+                           for t, data in zip(ref_deriv_t, ref_deriv)),
+                         *(peak(data[actual_kin, i]) for data in actual_deriv)))
+        spreads = tuple(max(times) - min(times) if "" not in times else ""
+                        for times in (settle_ref, settle_actual))
+        synchronization.append((segment, *spreads))
+
+    for filename, header, entries in (
+        ("validation_metrics.csv",
+         ("segment", "joint", "target_rad", "actual_n", "aligned_n", "actual_target_rmse_rad",
+          "actual_target_peak_rad", "actual_reference_rmse_rad", "actual_reference_peak_rad",
+          "reference_settle_s", "actual_settle_s", "reference_v_peak_rad_s",
+          "reference_a_peak_rad_s2", "reference_jerk_peak_rad_s3", "actual_v_est_peak_rad_s",
+          "actual_a_est_peak_rad_s2", "actual_jerk_est_peak_rad_s3"), rows),
+        ("validation_sync.csv", ("segment", "reference_arrival_spread_s", "actual_arrival_spread_s"),
+         synchronization),
+    ):
+        with (output / filename).open("w", newline="", encoding="utf-8") as file:
+            writer = csv.writer(file)
+            writer.writerow(header)
+            writer.writerows(entries)
+
+    with (output / "validation_kinematics.csv").open("w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        writer.writerow(("stream", "time_from_first_waypoint_s", "quantity", *JOINTS))
+        for quantity, ref_t, ref_values, actual_values in zip(
+            ("velocity_rad_s", "acceleration_rad_s2", "jerk_rad_s3"),
+            ref_deriv_t, ref_deriv, actual_deriv,
+        ):
+            for stream, times, values in (("reference", ref_t, ref_values),
+                                          ("feedback_estimate", actual_deriv_t, actual_values)):
+                for t, row in zip(times, values):
+                    if origin <= t < end:
+                        writer.writerow((stream, t - origin, quantity,
+                                         *(value if np.isfinite(value) else "" for value in row)))
+
+    fig, axes = plt.subplots(6, 4, figsize=(17, 12), sharex=True)
+    for ax, title in zip(axes[0], ("Position [rad]", "Velocity [rad/s]",
+                                    "Acceleration [rad/s²]", "Jerk [rad/s³]")):
+        ax.set_title(title)
+    for i, (position_ax, *motion_axes) in enumerate(axes):
+        position_ax.set_ylabel(JOINTS[i])
+        position_ax.step(np.r_[target[changes, 0], end] - origin, np.r_[target[changes, i + 1],
+                         target[changes[-1], i + 1]], where="post", color="C0", label="Target")
+        draw_line(position_ax, actual_t - origin, actual[:, i + 1], gap, label="Feedback", color="C1")
+        draw_line(position_ax, ref_q[:, 0] - origin, ref_q[:, i + 1], gap, label="Reference", color="C2")
+        for j, ax in enumerate(motion_axes):
+            draw_line(ax, ref_deriv_t[j] - origin, ref_deriv[j][:, i], gap,
+                      label="Reference (cycle average)" if j == 2 else "Reference", color="C2")
+            draw_line(ax, actual_deriv_t - origin, actual_deriv[j, :, i], gap,
+                      label=f"Feedback estimate ({(width - 1) * dt * 1000:.0f} ms window)", color="C1")
+        for ax in axes[i]:
+            ax.set_xlim(0, end - origin)
+            ax.grid(alpha=0.25)
+            for boundary in bounds[1:-1]:
+                ax.axvline(boundary - origin, color="0.7", linewidth=0.8)
+    for ax in axes[0]:
+        ax.legend(fontsize=7)
+    for ax in axes[-1]:
+        ax.set_xlabel("Time since first waypoint [s]")
+    fig.tight_layout()
+    try:
+        fig.savefig(output / "validation_kinematics.png", dpi=150)
+    finally:
+        plt.close(fig)
+    print(f"Validation report: {output} ({width} feedback samples per fit; "
+          f"{np.count_nonzero(~consecutive)} non-consecutive reference pairs)")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("recording", type=Path, help="session directory or tracking.csv")
@@ -180,14 +362,21 @@ def main():
     parser.add_argument("--max-gap", type=float, default=0.10, help="largest time gap to interpolate [s]")
     parser.add_argument(
         "--enabled-only", action="store_true", help="plot and score only hardware-enabled intervals")
+    parser.add_argument("--validation", action="store_true", help="report the three six-axis validation moves")
+    parser.add_argument("--feedback-window", type=float, default=0.11, help="feedback derivative window [s]")
+    parser.add_argument("--otg-cycle", type=float, default=0.005, help="nominal OTG period [s]")
     args = parser.parse_args()
-    if not np.isfinite(args.max_gap) or args.max_gap <= 0.0:
-        parser.error("--max-gap must be finite and positive")
+    for name in ("max_gap", "feedback_window", "otg_cycle"):
+        value = getattr(args, name)
+        if not np.isfinite(value) or value <= 0.0:
+            parser.error(f"--{name.replace('_', '-')} must be finite and positive")
     log = args.recording / "tracking.csv" if args.recording.is_dir() else args.recording
     output = args.output_dir or log.parent
     try:
         samples, events = read_log(log)
-        report(samples, events, output, args.max_gap, args.enabled_only)
+        report(samples, events, output, args.max_gap, args.enabled_only or args.validation)
+        if args.validation:
+            validation_report(log, samples, events, output, args.feedback_window, args.otg_cycle)
     except (ValueError, OSError) as error:
         print(f"Tracking report failed: {error}", file=sys.stderr)
         return 1

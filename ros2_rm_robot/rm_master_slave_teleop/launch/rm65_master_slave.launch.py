@@ -79,6 +79,8 @@ def generate_launch_description():
     allow_hardware_output = LaunchConfiguration("allow_hardware_output")
     canfd_abg_enabled = LaunchConfiguration("canfd_abg_enabled")
     start_rviz = LaunchConfiguration("start_rviz")
+    start_master = LaunchConfiguration("start_master")
+    bridge_config = LaunchConfiguration("bridge_config")
 
     # 启动虚拟“主臂”模型的 robot_state_publisher。
     # namespace + name 组成完整节点名：
@@ -112,7 +114,7 @@ def generate_launch_description():
             # 参数列表按顺序合并。先加载 YAML 中 rm_teleop_bridge.ros__parameters，
             # 再用下面的字典覆盖/补充同名参数。因此命令行 launch 参数会覆盖 YAML
             # 里的 output_mode 和 allow_hardware_output 默认值。
-            config_path,
+            bridge_config,
             {
                 "robot_description": robot_description,
                 "robot_description_semantic": robot_description_semantic,
@@ -134,6 +136,7 @@ def generate_launch_description():
         executable="rm_rviz_joint_master",
         name="rm_rviz_joint_master",
         output="screen",
+        condition=IfCondition(start_master),
         parameters=[
             # 同样先读取本节点在 YAML 中的参数，再补充运动学/语义模型字符串。
             config_path,
@@ -177,6 +180,8 @@ def generate_launch_description():
             ),
             # IfCondition 能识别这里的 "true"/"false" 文本；默认启动 RViz。
             DeclareLaunchArgument("start_rviz", default_value="true"),
+            DeclareLaunchArgument("start_master", default_value="true"),
+            DeclareLaunchArgument("bridge_config", default_value=config_path),
             DeclareLaunchArgument(
                 "canfd_abg_enabled",
                 default_value="false",

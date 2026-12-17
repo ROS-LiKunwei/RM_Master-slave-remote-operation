@@ -15,6 +15,10 @@
 
 #include "rm_driver/rm_driver.h"
 
+#include <algorithm>
+#include <array>
+#include <atomic>
+
 using namespace std::chrono_literals;
 
 namespace
@@ -24,6 +28,42 @@ std::mutex arm_lifecycle_mutex;
 bool rm_api_initialized = false;
 int arm_ownership_fd = -1;
 char arm_ownership_endpoint[INET_ADDRSTRLEN + 7] {};
+
+int64_t steady_now_ns()
+{
+  using namespace std::chrono;
+  return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+// Buffer a bounded batch from the SDK thread. Sequence gaps expose discarded diagnostics.
+using UdpTimingBatch = std::array<rm_ros_interfaces::msg::UdpJointTiming, 64>;
+UdpTimingBatch udp_joint_timing_batch;
+std::mutex udp_joint_timing_mutex;
+std::atomic<bool> udp_joint_timing_requested{false};
+std::atomic<uint64_t> udp_joint_timing_sequence{0};
+std::size_t udp_joint_timing_count = 0;
+
+void capture_udp_joint_timing(const rm_realtime_arm_joint_state_t & data)
+{
+  const auto arrival = steady_now_ns();
+  const auto sequence = ++udp_joint_timing_sequence;
+  std::unique_lock<std::mutex> lock(udp_joint_timing_mutex, std::try_to_lock);
+  if (!lock || udp_joint_timing_count == udp_joint_timing_batch.size()) {
+    return;
+  }
+  auto & sample = udp_joint_timing_batch[udp_joint_timing_count++];
+  sample.sequence = sequence;
+  sample.callback_steady_ns = arrival;
+  sample.sdk_parse_result = data.errCode;
+  sample.joint_speed_requested = udp_joint_speed_state_g;
+  sample.dof = arm_dof_g == 7 ? 7 : 6;
+  for (std::size_t i = 0; i < sample.position_rad.size(); ++i) {
+    const bool present = i < sample.dof;
+    sample.position_rad[i] = present ? data.joint_status.joint_position[i] * DEGREE_RAD : 0;
+    sample.joint_speed_sdk_raw[i] =
+      present && sample.joint_speed_requested ? data.joint_status.joint_speed[i] : 0;
+  }
+}
 
 class ShutdownRequested : public std::runtime_error
 {
@@ -505,8 +545,11 @@ void RmArm::Arm_MoveC_Callback(rm_ros_interfaces::msg::Movec::SharedPtr msg)
   }
 }
 
-void RmArm::Arm_Movej_CANFD_Callback(rm_ros_interfaces::msg::Jointpos::SharedPtr msg)
+void RmArm::Arm_Movej_CANFD_Callback(
+  rm_ros_interfaces::msg::Jointpos::SharedPtr msg, const rclcpp::MessageInfo & info)
 {
+  const auto callback_time = steady_now_ns();
+  const bool record_timing = canfd_sdk_timing_publisher_->get_subscription_count() > 0;
   float joint[7];
   bool follow;
   float expand;
@@ -529,7 +572,24 @@ void RmArm::Arm_Movej_CANFD_Callback(rm_ros_interfaces::msg::Jointpos::SharedPtr
   // std::cout<<"Service_Movej_CANFD_With_Radio is run!!!!"<<std::endl;
   // res = Rm_Api.Service_Movej_CANFD_With_Radio(m_sockhand, joint, follow, expand, trajectory_mode, radio);
   // if(stop_flag == false)
+  const auto sdk_begin = record_timing ? steady_now_ns() : 0;
   res = Rm_Api.rm_movej_canfd(robot_handle, joint, follow, expand, trajectory_mode, radio);
+  if (record_timing) {
+    const auto sdk_end = steady_now_ns();
+    const auto & metadata = info.get_rmw_message_info();
+    rm_ros_interfaces::msg::CanfdSdkTiming timing;
+    timing.sequence = ++canfd_sdk_sequence_;
+    timing.dds_source_system_ns = metadata.source_timestamp;
+    timing.dds_received_system_ns = metadata.received_timestamp;
+    timing.callback_steady_ns = callback_time;
+    timing.sdk_begin_steady_ns = sdk_begin;
+    timing.sdk_end_steady_ns = sdk_end;
+    timing.sdk_result = res;
+    timing.follow = follow;
+    timing.trajectory_mode = trajectory_mode;
+    timing.radio = radio;
+    canfd_sdk_timing_publisher_->publish(timing);
+  }
 
   movej_CANFD_data.data = res;
   if (movej_CANFD_data.data != 0) {
@@ -3381,6 +3441,9 @@ void RmArm::Arm_Get_Force_Data_Callback(const std_msgs::msg::Empty::SharedPtr ms
 
 void Udp_Robot_Status_Callback(rm_realtime_arm_joint_state_t data)
 {
+  if (udp_joint_timing_requested.load(std::memory_order_relaxed)) {
+    capture_udp_joint_timing(data);
+  }
   for (int i = 0; i < 6; i++) {
     Udp_RM_Joint.joint[i] = data.joint_status.joint_position[i];
     Udp_RM_Joint.err_flag[i] = data.joint_status.joint_err_code[i];
@@ -3477,6 +3540,29 @@ void Udp_Robot_Status_Callback(rm_realtime_arm_joint_state_t data)
   // }
 }
 
+
+void UdpPublisherNode::publish_udp_joint_timing()
+{
+  const bool requested = udp_joint_timing_publisher_->get_subscription_count() > 0;
+  const bool was_requested = udp_joint_timing_requested.exchange(requested, std::memory_order_relaxed);
+  if (!requested && !was_requested) {
+    return;
+  }
+  UdpTimingBatch batch;
+  std::size_t count = 0;
+  {
+    std::lock_guard<std::mutex> lock(udp_joint_timing_mutex);
+    count = udp_joint_timing_count;
+    std::copy_n(udp_joint_timing_batch.begin(), count, batch.begin());
+    udp_joint_timing_count = 0;
+  }
+  if (requested) {
+    for (std::size_t i = 0; i < count; ++i) {
+      batch[i].publish_steady_ns = steady_now_ns();
+      udp_joint_timing_publisher_->publish(batch[i]);
+    }
+  }
+}
 
 void UdpPublisherNode::udp_timer_callback()
 {
@@ -3639,6 +3725,7 @@ void UdpPublisherNode::udp_timer_callback()
       udp_onezeroforce_.force_fz = Udp_RM_Joint.one_zero_force;
       this->One_Zero_Force_Result->publish(udp_onezeroforce_);
     }
+    publish_udp_joint_timing();
   } else {
     const auto now = std::chrono::steady_clock::now();
     if (now < next_reconnect_attempt_) {
@@ -3737,6 +3824,8 @@ UdpPublisherNode::UdpPublisherNode()
     std::bind(&UdpPublisherNode::heart_timer_callback, this), callback_group_time2_);
   /********************************************************************UDP传输数据**********************************************************/
   Joint_Position_Result = this->create_publisher<sensor_msgs::msg::JointState>("joint_states", 10);  // 发布当前的关节角度
+  udp_joint_timing_publisher_ = this->create_publisher<rm_ros_interfaces::msg::UdpJointTiming>(
+    "rm_driver/udp_joint_timing", rclcpp::SensorDataQoS());
   Arm_Position_Result = this->create_publisher<geometry_msgs::msg::Pose>(
     "rm_driver/udp_arm_position", 10);  // 发布当前的关节姿态
   Six_Force_Result = this->create_publisher<rm_ros_interfaces::msg::Sixforce>(
@@ -4008,9 +4097,12 @@ RmArm::RmArm()
     std::bind(&RmArm::Arm_MoveC_Callback, this, std::placeholders::_1),
     sub_opt4);
   /******************************************角度透传*****************************************/
+  canfd_sdk_timing_publisher_ = this->create_publisher<rm_ros_interfaces::msg::CanfdSdkTiming>(
+    "rm_driver/canfd_sdk_timing", rclcpp::SensorDataQoS());
   Movej_CANFD_Cmd = this->create_subscription<rm_ros_interfaces::msg::Jointpos>(
     "rm_driver/movej_canfd_cmd", rclcpp::ParametersQoS(),
-    std::bind(&RmArm::Arm_Movej_CANFD_Callback, this, std::placeholders::_1),
+    std::bind(
+      &RmArm::Arm_Movej_CANFD_Callback, this, std::placeholders::_1, std::placeholders::_2),
     sub_opt4);
   Movej_CANFD_Custom_Cmd = this->create_subscription<rm_ros_interfaces::msg::Jointposcustom>(
     "rm_driver/movej_canfd_custom_cmd", rclcpp::ParametersQoS(),

@@ -10,6 +10,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <sstream>
@@ -26,6 +27,7 @@
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
 #include "rm_master_slave_teleop/teleop_core.hpp"
+#include "rm_ros_interfaces/msg/canfd_publish_timing.hpp"
 #include "rm_ros_interfaces/msg/jointenflag.hpp"
 #include "rm_ros_interfaces/msg/jointerrorcode.hpp"
 #include "rm_ros_interfaces/msg/jointpos.hpp"
@@ -162,6 +164,8 @@ public:
       "/rm_teleop/debug_trajectory", rclcpp::QoS(1).reliable());
     debug_command_publisher_ = create_publisher<sensor_msgs::msg::JointState>(
       "/rm_teleop/debug_joint_command", rclcpp::QoS(1).reliable());
+    reference_state_publisher_ = create_publisher<trajectory_msgs::msg::JointTrajectory>(
+      "/rm_teleop/canfd_reference_state", rclcpp::SensorDataQoS());
     status_publisher_ = create_publisher<std_msgs::msg::String>(
       "/rm_teleop/status", rclcpp::QoS(1).reliable().transient_local());
     enabled_publisher_ = create_publisher<std_msgs::msg::Bool>(
@@ -171,6 +175,8 @@ public:
     // update() 才会向 Action 或 CANFD 后端输出。
     canfd_publisher_ = create_publisher<rm_ros_interfaces::msg::Jointpos>(
       canfd_topic_, rclcpp::QoS(1).reliable());
+    canfd_timing_publisher_ = create_publisher<rm_ros_interfaces::msg::CanfdPublishTiming>(
+      "/rm_teleop/canfd_publish_timing", rclcpp::SensorDataQoS());
     stop_publisher_ = create_publisher<std_msgs::msg::Empty>(
       stop_topic_, rclcpp::QoS(1).reliable());
     action_client_ = rclcpp_action::create_client<FollowJointTrajectory>(this, action_name_);
@@ -534,6 +540,7 @@ private:
       if (canfd_abg_) {
         canfd_abg_->clear();
       }
+      canfd_reference_steps_ = 0;
     }
     hardware_enabled_ = true;
     last_sent_target_sequence_ = 0;
@@ -731,8 +738,47 @@ private:
     command.follow = canfd_follow_;
     command.expand = 0.0f;
     command.dof = 6;
-    // 发布 rm_ros_interfaces/msg/Jointpos。
+    publish_canfd_command(command);
+    ++canfd_reference_steps_;
+    if (reference_state_publisher_->get_subscription_count() > 0) {
+      publish_reference_state(*next);
+    }
+  }
+
+  void publish_canfd_command(const rm_ros_interfaces::msg::Jointpos & command)
+  {
+    if (canfd_timing_publisher_->get_subscription_count() == 0) {
+      canfd_publisher_->publish(command);
+      return;
+    }
+    using namespace std::chrono;
+    rm_ros_interfaces::msg::CanfdPublishTiming timing;
+    timing.sequence = ++canfd_timing_sequence_;
+    timing.publish_begin_steady_ns = duration_cast<nanoseconds>(
+      steady_clock::now().time_since_epoch()).count();
+    timing.publish_begin_system_ns = duration_cast<nanoseconds>(
+      system_clock::now().time_since_epoch()).count();
     canfd_publisher_->publish(command);
+    timing.publish_end_system_ns = duration_cast<nanoseconds>(
+      system_clock::now().time_since_epoch()).count();
+    timing.publish_end_steady_ns = duration_cast<nanoseconds>(
+      steady_clock::now().time_since_epoch()).count();
+    canfd_timing_publisher_->publish(timing);
+  }
+
+  // 单点轨迹消息保留 Ruckig 的 q/v/a。名义时间按步数累计，便于离线检测丢帧并计算 jerk。
+  void publish_reference_state(const rm_ruckig_otg::State & state)
+  {
+    trajectory_msgs::msg::JointTrajectory message;
+    message.header.stamp = now();
+    message.joint_names.assign(joint_names_.begin(), joint_names_.end());
+    auto & point = message.points.emplace_back();
+    point.positions.assign(state.position.begin(), state.position.end());
+    point.velocities.assign(state.velocity.begin(), state.velocity.end());
+    point.accelerations.assign(state.acceleration.begin(), state.acceleration.end());
+    point.time_from_start = rclcpp::Duration::from_seconds(
+      static_cast<double>(canfd_reference_steps_) / control_rate_hz_);
+    reference_state_publisher_->publish(message);
   }
 
   // 镜像发布实际生成的 CANFD 参考，便于只读观测和离线分析。
@@ -858,10 +904,14 @@ private:
   rclcpp_action::Client<FollowJointTrajectory>::SharedPtr action_client_;
   GoalHandle::SharedPtr active_goal_;
   rclcpp::Publisher<rm_ros_interfaces::msg::Jointpos>::SharedPtr canfd_publisher_;
+  rclcpp::Publisher<rm_ros_interfaces::msg::CanfdPublishTiming>::SharedPtr canfd_timing_publisher_;
+  std::uint64_t canfd_timing_sequence_{0};
   rclcpp::Publisher<std_msgs::msg::Empty>::SharedPtr stop_publisher_;
   rclcpp::Publisher<trajectory_msgs::msg::JointTrajectory>::SharedPtr
     debug_trajectory_publisher_;
   rclcpp::Publisher<sensor_msgs::msg::JointState>::SharedPtr debug_command_publisher_;
+  rclcpp::Publisher<trajectory_msgs::msg::JointTrajectory>::SharedPtr reference_state_publisher_;
+  std::uint64_t canfd_reference_steps_{0};
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr status_publisher_;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr enabled_publisher_;
   rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr feedback_subscription_;

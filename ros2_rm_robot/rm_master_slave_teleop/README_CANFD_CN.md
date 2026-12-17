@@ -431,3 +431,162 @@ RM65-6F CANFD 主从方案的关键约束是：
 ```
 
 只有只读验收全部通过，并由现场操作员明确解除运行时硬件锁后，真机才进入跟随状态。
+
+## 11. 六轴 Ruckig OTG 对比试验
+
+验证程序在 50 Hz 上重复发送每个六轴目标。对当前 CANFD 基线，Ruckig 仍以 200 Hz 生成参考。设现场确认过的静止姿态为 `q0`，偏移量为 `d = [0.06, -0.05, 0.07, -0.08, 0.05, -0.06]` rad。触发后依次保持 `q0 + d`、`q0 - d`、`q0`，每段 2.5 s。最大一次单轴目标位移为 **0.16 rad**，六轴在同一条消息里切换目标，由 OTG 生成平滑参考。程序只运行一遍，最后维持中心目标，直到操作员撤使能。
+
+以下终端均先执行环境设置。源码变更后从工作空间根目录执行一次 `colcon build --packages-select rm_master_slave_teleop`，然后重新加载环境。
+
+```bash
+cd /home/likunwei/rm_ws
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+```
+
+1. 按本指南启动驱动专用 launch，保持硬件锁定，确认路径及工作区无干涉。读取 `ros2 topic echo /joint_states --once`，按 **joint1 到 joint6** 的顺序保存经过现场确认的静止中心姿态。两轮对照使用同一个中心、同一负载。中心偏差超过 0.01 rad 时，程序拒绝发起验证。
+2. 在新终端启动桥。停掉其他主臂目标发布器，保持 CANFD 命令端点一发一收。
+
+   ```bash
+   ros2 launch rm_master_slave_teleop rm65_master_slave.launch.py \
+     output_mode:=canfd_stream allow_hardware_output:=true \
+     start_master:=false start_rviz:=false canfd_abg_enabled:=false
+   ```
+
+3. 在独立终端启动记录器和轨迹发生器。将 `CENTER_RAD` 设为第 1 步得到的 YAML 数组，保留小数格式。记录器会打印本轮 `tracking.csv` 的实际路径。
+
+   ```bash
+   ros2 run rm_master_slave_teleop record_tracking.py --ros-args \
+     -p record_reference_state:=true -p output_root:="$HOME/rm_ws_tracking_logs/validation_abg_off"
+   ```
+
+   ```bash
+   ros2 run rm_master_slave_teleop run_validation_trajectory.py --ros-args \
+     -p center_rad:="$CENTER_RAD"
+   ```
+
+4. 在端点、反馈及现场检查通过后，由现场操作员解锁。确认返回 `success=True`，再单独触发一次轨迹。看到发生器打印 `Final hold complete` 后撤使能，确认撤使能成功再停止记录器。
+
+   ```bash
+   ros2 topic info /rm_driver/movej_canfd_cmd --verbose
+   ros2 topic info /rm_teleop/master/target --verbose
+   ros2 service call /rm_teleop/set_hardware_enabled std_srvs/srv/SetBool '{data: true}'
+   ros2 service call /rm_teleop/start_validation_trajectory std_srvs/srv/Trigger '{}'
+   # 等待最终保持段结束
+   ros2 service call /rm_teleop/set_hardware_enabled std_srvs/srv/SetBool '{data: false}'
+   ```
+
+5. 对本次会话生成报告。若改变 `control_rate`，同步用 `--otg-cycle` 指定对应的名义周期，跨组保持相同的反馈估算窗口。
+
+   ```bash
+   ros2 run rm_master_slave_teleop plot_tracking.py "$TRACKING_CSV" --validation
+   ```
+
+报告包括以下文件。
+
+| 文件 | 内容 |
+|---|---|
+| `tracking_comparison.png` | 主臂目标、OTG 参考、从臂反馈及位置误差 |
+| `validation_kinematics.png` | 三段有效动作中各轴的 q、速度、加速度、jerk 曲线 |
+| `validation_kinematics.csv` | 参考与从臂估计速度、加速度、jerk 的逐点数据 |
+| `validation_metrics.csv` | 每段每轴的两类跟踪误差、运动学峰值、到达时间 |
+| `validation_sync.csv` | 每段六轴到达时间差，某轴未持续进入位置容差时留空 |
+
+参考位置、速度和加速度由 Ruckig 直接导出。参考 jerk 用相邻参考加速度除以名义周期，代表该周期的平均 jerk，丢帧处留空。从臂速度、加速度和 jerk 从位置反馈做约 110 ms 的局部三次拟合，峰值会受采样噪声和滤波窗口影响。同步表用参考 0.001 rad、实测 0.01 rad 的到达容差，并要求进入容差后至少保持 150 ms。
+
+先以相同中心和 `0.60 / 2.0 / 15` 配置分别跑 ABG 关和开，每组独立保存三轮。要对照限幅，可复制原 YAML，只改一项限幅数组，在桥启动时传 `bridge_config:=/绝对路径/候选.yaml`。如果某项参考峰值没有接近当前上限，这条小幅轨迹对该上限的辨识力有限。优先用 `actual_reference_rmse_rad` 判断从臂跟踪，用 `actual_target_rmse_rad` 和到达时间判断限幅对整段响应的影响。
+
+## 12. CANFD 时序记录
+
+从工作空间根目录重新构建三个包，然后重新加载环境。下一轮用新构建启动桥接器和驱动。验证轨迹的输入和使能流程见第 11 节。
+
+```bash
+cd /home/likunwei/rm_ws
+source /opt/ros/humble/setup.bash
+colcon build --packages-select rm_ros_interfaces rm_driver rm_master_slave_teleop
+source install/setup.bash
+```
+
+启动本轮记录时附加 `record_canfd_timing:=true`。记录器订阅独立的诊断话题，桥接器和驱动在检测到诊断订阅时才发送时序样本。
+
+```bash
+ros2 run rm_master_slave_teleop record_tracking.py --ros-args \
+  -p record_reference_state:=true \
+  -p record_canfd_timing:=true \
+  -p output_root:="$HOME/rm_ws_tracking_logs/validation_timing"
+```
+
+撤使能并停止记录器后，将 `TRACKING_CSV` 设为记录器打印的本轮 `tracking.csv` 路径，再运行报告。
+
+```bash
+ros2 run rm_master_slave_teleop report_canfd_timing.py "$TRACKING_CSV"
+```
+
+| 文件 | 内容 |
+|---|---|
+| `canfd_publish_timing.csv` | 桥接器调用 ROS 发布的起止时间，记录主机单调时钟和系统时钟 |
+| `canfd_sdk_timing.csv` | DDS 时间戳、驱动回调入口、SDK 调用起止、返回码、高跟随标志、`trajectory_mode` 和 `radio` |
+| `udp_joint_timing.csv` | SDK 的 UDP 回调到达时间、诊断发布时刻、解析状态，以及同一帧的关节位置与 SDK 原始速度 |
+| `canfd_command_latency.csv` | 逐条命令的桥接器到驱动回调、驱动准备和 SDK 调用耗时 |
+| `canfd_timing_summary.csv` | 每类耗时或间隔的 P50、P95、P99、最大值以及超过 10 ms 的间隔数 |
+| `canfd_timing_coverage.csv` | 配对覆盖率、序号缺口和 SDK、UDP 返回错误统计 |
+
+桥端和驱动部署在同一主机时，单调时钟可以直接用于跨进程耗时。报告仅在 DDS 源时间戳唯一落入对应 ROS 发布调用的系统时钟区间时才配对，缺少时间戳或配对不明确时保留空值。SDK 调用返回时间表示主机 API 返回。UDP 记录时间表示 SDK 将解析结果交给本机回调的时刻。控制器内部采样时间和命令生效时刻没有出现在这些记录中。
+
+UDP 诊断统计有 CANFD 指令时只覆盖从第一条驱动回调到最后一次 SDK 返回的时间段。原始 UDP CSV 保留整轮回调。速度列保留 SDK 原始值，`joint_speed_requested` 标记驱动是否已请求速度上报，`sdk_parse_result` 为非零的行不能用于运动学分析。诊断使用有界缓冲与尽力交付 QoS，缺帧可从时序覆盖率和序号缺口检查。
+
+### 核对控制器速度字段
+
+`record_canfd_timing:=true` 同时记录 `udp_joint_speed_topic.csv`，保留驱动速度话题的原始值和主机接收时间。UDP 回调 CSV 也保留 SDK 返回的原始值，`sdk_parse_result=-3` 的行只用于诊断。两种记录都不能单靠数值存在就判断速度有效。
+
+下面的被动抓包只筛选该从臂发往 8089 端口的 UDP 报文。示例使用当前 RM65 配置中的 `192.168.1.18`。在从臂硬件锁定时可以先验证是否有速度字段，跟踪对照时则让抓包与轨迹记录覆盖同一轮。使用 `Ctrl-C` 停止抓包。
+
+```bash
+ARM_IP=192.168.1.18
+IFACE="$(ip route get "$ARM_IP" | awk '{for(i=1;i<NF;i++) if($i=="dev"){print $(i+1);exit}}')"
+PCAP="$HOME/rm_ws_tracking_logs/rm65_udp_$(date +%Y%m%d_%H%M%S).pcap"
+sudo tcpdump -i "$IFACE" -s 0 -U -Z "$(id -un)" -w "$PCAP" \
+  "src host $ARM_IP and udp dst port 8089"
+```
+
+停止后指定同一轮记录目录。只检查锁定状态的抓包时，省略 `--session` 即可。
+
+```bash
+ros2 run rm_master_slave_teleop report_udp_speed.py "$PCAP" \
+  --arm-ip "$ARM_IP" --session "$SESSION_DIR"
+```
+
+报告会列出报文总数、缺字段或格式错误的数量，并把具有完整关节位置和速度数组的报文保存为 `udp_wire_joint_speed.csv`。它保留 JSON 计数值、按协议单位换算的 rad/s 及主机抓包时刻。若目录中有参考速度记录，生成 `udp_wire_speed_comparison.png`。若有 ROS 原始速度记录，终端同时列出几种单位下的对照残差，便于核查 SDK 的换算。抓包时间和 ROS 接收时间都来自本机，无法替代控制器内部采样时刻。
+
+对本工作空间这台三代 RM65-6FI，六轴换向段的 UDP 速度积分与同一报文的位置变化相符的尺度约为每计数 `0.02 RPM`。分析这台设备时传入 `--wire-speed-count-unit 0.02-rpm`，脚本会生成带 `_002rpm` 后缀的文件。ROS 话题与抓包计数的数值比例用于核查 SDK 处理，物理单位仍以同一帧位置与速度的运动一致性核对。
+
+## 13. 基座 X 方向 10 cm 往返
+
+直线路径以 `base_link` 表达，末端取六维力版模型的 `Link6` 原点。保持起始姿态，先沿基座 −X 平移 0.10 m，保持 0.5 s，再沿 +X 平移 0.10 m 回起点。两段各用 4 s，采用端点速度、加速度和 jerk 均为零的七次最小 snap 时间曲线。
+
+规划器是离线程序。它用上一点作逆解初值，对整条参考每 5 ms 检查逆解收敛、软限和 MoveIt 自碰撞，再检查关节运动学限幅，全部通过后才输出 50 Hz 的目标 CSV。模型检查范围以 URDF/SRDF 为准。试验前现场还要确认末端工具、安装物和整段扫掠空间。
+
+```bash
+cd /home/likunwei/rm_ws
+source /opt/ros/humble/setup.bash
+source install/setup.bash
+
+PLAN_DIR="$(mktemp -d "$HOME/rm_ws_tracking_logs/cartesian_x10cm_XXXXXX")"
+DESCRIPTION="$(ros2 pkg prefix --share rm_description)"
+MOVEIT="$(ros2 pkg prefix --share rm_65_config)"
+xacro "$DESCRIPTION/urdf/rm_65.urdf.xacro" link6_type:=Link6_6fb > "$PLAN_DIR/rm65.urdf"
+
+# q1 … q6 取已确认静止时的 /joint_states，按 joint1 到 joint6 的顺序填写。
+ros2 run rm_master_slave_teleop plan_cartesian_validation \
+  "$PLAN_DIR/rm65.urdf" "$MOVEIT/config/rm_65_description.srdf" \
+  "$q1" "$q2" "$q3" "$q4" "$q5" "$q6" > "$PLAN_DIR/target.csv"
+```
+
+保留第 11 节的驱动、桥接器、记录器和使能流程，用以下命令取代阶跃轨迹发生器。首轮直线试验建议显式关闭 ABG，并在使能前核实参数。发生器只在实测关节位置贴近 CSV 起点时发布待命目标，单独触发后才推进轨迹。
+
+```bash
+ros2 run rm_master_slave_teleop run_validation_trajectory.py --ros-args \
+  -p trajectory_csv:="$PLAN_DIR/target.csv"
+```
+
+CSV 的直线是目标末端路径。CANFD 桥仍用连续的 Ruckig 关节参考，因此从臂实际的笛卡尔路径需用反馈做正运动学评估。画图用 `plot_tracking.py --enabled-only`，阶跃专用的 `--validation` 依赖三次阶跃目标变化。

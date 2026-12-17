@@ -51,6 +51,8 @@
 #include "rclcpp/rclcpp.hpp"
 #include "rm_driver/rm_define.h"
 #include "rm_driver/rm_service.h"
+#include "rm_ros_interfaces/msg/canfd_sdk_timing.hpp"
+#include "rm_ros_interfaces/msg/udp_joint_timing.hpp"
 #include "rm_ros_interfaces/msg/movej.hpp"
 #include "rm_ros_interfaces/msg/movel.hpp"
 #include "rm_ros_interfaces/msg/movec.hpp"
@@ -271,7 +273,8 @@ public:
   void Arm_MoveL_Callback(rm_ros_interfaces::msg::Movel::SharedPtr msg);
   void Arm_MoveL_Offset_Callback(rm_ros_interfaces::msg::Moveloffset::SharedPtr msg);
   void Arm_MoveC_Callback(rm_ros_interfaces::msg::Movec::SharedPtr msg);  // 圆弧运动控制
-  void Arm_Movej_CANFD_Callback(rm_ros_interfaces::msg::Jointpos::SharedPtr msg);  // 角度透传控制
+  void Arm_Movej_CANFD_Callback(
+    rm_ros_interfaces::msg::Jointpos::SharedPtr msg, const rclcpp::MessageInfo & info);
   void Arm_Movej_CANFD_Custom_Callback(rm_ros_interfaces::msg::Jointposcustom::SharedPtr msg);  // 角度透传控制高跟随下可自定义模式
   void Arm_Movep_CANFD_Callback(rm_ros_interfaces::msg::Cartepos::SharedPtr msg);  // 位姿透传控制
   void Arm_Movep_CANFD_Custom_Callback(rm_ros_interfaces::msg::Carteposcustom::SharedPtr msg);  // 位姿透传控制高跟随下可自定义模式
@@ -452,6 +455,8 @@ private:
   rclcpp::Subscription < rm_ros_interfaces::msg::Movec > ::SharedPtr MoveC_Cmd;
   /*******************************************角度透传运动控制订阅器*************************************/
   rclcpp::Subscription < rm_ros_interfaces::msg::Jointpos > ::SharedPtr Movej_CANFD_Cmd;
+  rclcpp::Publisher<rm_ros_interfaces::msg::CanfdSdkTiming>::SharedPtr canfd_sdk_timing_publisher_;
+  uint64_t canfd_sdk_sequence_{0};
   rclcpp::Subscription < rm_ros_interfaces::msg::Jointposcustom >
   ::SharedPtr Movej_CANFD_Custom_Cmd;
   /*******************************************角度透传运动控制订阅器*************************************/
@@ -866,6 +871,8 @@ public:
   bool read_data();
 
 private:
+  void publish_udp_joint_timing();
+  rclcpp::Publisher<rm_ros_interfaces::msg::UdpJointTiming>::SharedPtr udp_joint_timing_publisher_;
   rclcpp::CallbackGroup::SharedPtr callback_group_time1_;
   rclcpp::CallbackGroup::SharedPtr callback_group_time2_;
   rclcpp::CallbackGroup::SharedPtr callback_group_time3_;

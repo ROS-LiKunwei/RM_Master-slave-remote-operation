@@ -33,6 +33,9 @@ set(msg_files
   msg/Setforceposition.msg
   msg/Getallframe.msg
   msg/Jointpos.msg
+  msg/CanfdPublishTiming.msg
+  msg/CanfdSdkTiming.msg
+  msg/UdpJointTiming.msg
   # msg/Jointpos75.msg
   msg/Cartepos.msg
   msg/Jointerrclear.msg

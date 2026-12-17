@@ -41,13 +41,19 @@ ament_target_dependencies(rm_rviz_joint_master
   interactive_markers moveit_core rclcpp sensor_msgs srdfdom std_srvs urdf
   visualization_msgs)
 
-install(TARGETS teleop_core rm_teleop_bridge rm_rviz_joint_master
+add_executable(plan_cartesian_validation src/plan_cartesian_validation.cpp)
+target_compile_features(plan_cartesian_validation PUBLIC cxx_std_17)
+ament_target_dependencies(plan_cartesian_validation moveit_core srdfdom urdf)
+
+install(TARGETS teleop_core rm_teleop_bridge rm_rviz_joint_master plan_cartesian_validation
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY include/ DESTINATION include)
 install(DIRECTORY config launch rviz DESTINATION share/${PROJECT_NAME})
-install(PROGRAMS scripts/record_tracking.py scripts/plot_tracking.py
+install(PROGRAMS scripts/record_tracking.py scripts/plot_tracking.py scripts/run_validation_trajectory.py
+  scripts/report_canfd_timing.py
+  scripts/report_udp_speed.py
   DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
