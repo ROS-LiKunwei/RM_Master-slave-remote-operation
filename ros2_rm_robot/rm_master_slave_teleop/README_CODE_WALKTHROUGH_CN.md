@@ -140,11 +140,11 @@ velocity = [dq1, dq2, dq3, dq4, dq5, dq6]        # 可选
 
 ### 4.2 CANFD 输出：`rm_ros_interfaces/msg/Jointpos`
 
-[`update_canfd()`](src/rm_teleop_bridge.cpp#L656) 填入：
+[`update_canfd()`](src/rm_teleop_bridge.cpp#L680) 填入：
 
 ```text
 joint  = next[6]       # 本周期限速后的六关节位置
-follow = canfd_follow  # 当前默认 false
+follow = canfd_follow  # 当前 YAML 设为 true（高跟随）
 expand = 0.0
 dof    = 6
 ```
@@ -286,7 +286,7 @@ CANFD 的速度、加速度和 jerk 约束由 `rm_ruckig_otg` 处理。Action �
 
 ### 6.1 构造阶段
 
-[`TeleopBridge()`](src/rm_teleop_bridge.cpp#L56) 依次完成：
+[`TeleopBridge()`](src/rm_teleop_bridge.cpp#L57) 依次完成：
 
 1. 读取并验证 6 个关节名和四组限位数组；
 2. 检查 `output_mode` 只能是三种合法值；
@@ -295,7 +295,7 @@ CANFD 的速度、加速度和 jerk 约束由 `rm_ruckig_otg` 处理。Action �
 5. 创建调试、状态、CANFD、停止 publisher 和 Action client；
 6. 订阅真实反馈、主臂目标、使能、错误和六维力；
 7. 创建 `/rm_teleop/set_hardware_enabled` 服务；
-8. 创建 50 Hz 主循环 timer；
+8. 按 `control_rate` 创建主循环 timer（当前 YAML 为 200 Hz）；
 9. 发布 `hardware_enabled=false` 和 locked 状态。
 
 CANFD publisher 和 Action client 在构造时都会创建，但“接口存在”不等于“正在发送”。
@@ -303,7 +303,7 @@ CANFD publisher 和 Action client 在构造时都会创建，但“接口存在�
 
 ### 6.2 反馈回调
 
-[`on_feedback()`](src/rm_teleop_bridge.cpp#L298) 调用共享函数 `decode_joint_state()`，按名称得到：
+[`on_feedback()`](src/rm_teleop_bridge.cpp#L311) 调用共享函数 `decode_joint_state()`，按名称得到：
 
 ```text
 measured_position[6]
@@ -324,7 +324,7 @@ CANFD 跟踪检查比较的是“测量位置”和“内部流状态位置”�
 
 ### 6.3 主臂目标回调
 
-[`on_target()`](src/rm_teleop_bridge.cpp#L322) 依次检查：
+[`on_target()`](src/rm_teleop_bridge.cpp#L335) 依次检查：
 
 1. 六关节消息完整、无重复、数值有限；
 2. 目标位于软件限位内，并额外保留 `0.03 rad` 边界；
@@ -368,7 +368,7 @@ AND safety_ready() == true
 
 ### 7.2 `safety_ready()` 检查什么
 
-[`safety_ready()`](src/rm_teleop_bridge.cpp#L419) 按顺序检查：
+[`safety_ready()`](src/rm_teleop_bridge.cpp#L440) 按顺序检查：
 
 1. 最近一次接受的关节反馈未超过 `feedback_timeout`（默认 `0.10 s`）；
 2. 最近一次接受的主臂目标未超过 `target_timeout`（默认 `0.20 s`）；
@@ -378,7 +378,7 @@ AND safety_ready() == true
 
 ### 7.3 解锁服务
 
-[`set_hardware_enabled(true)`](src/rm_teleop_bridge.cpp#L452) 在上述检查之外还验证：
+[`set_hardware_enabled(true)`](src/rm_teleop_bridge.cpp#L473) 在上述检查之外还验证：
 
 - `dry_run` 永远拒绝解锁；
 - `allow_hardware_output=false` 时拒绝；
@@ -406,7 +406,7 @@ CANFD 模式必须恰好只有 `/rm_teleop_bridge` 一个发布者和 `/rm_drive
 
 ### 7.4 主循环
 
-[`update()`](src/rm_teleop_bridge.cpp#L523) 每 20 ms 执行一次：
+[`update()`](src/rm_teleop_bridge.cpp#L547) 按配置周期执行（当前名义周期为 5 ms）：
 
 ```text
 dry_run?
@@ -418,7 +418,7 @@ dry_run?
 
 ### 7.5 跳闸和停止
 
-[`trip()`](src/rm_teleop_bridge.cpp#L713) 在活动状态下：
+[`trip()`](src/rm_teleop_bridge.cpp#L750) 在活动状态下：
 
 1. `hardware_enabled=false`；
 2. 若存在 Action goal，则异步取消；
@@ -433,7 +433,7 @@ dry_run?
 
 ### 8.1 `dry_run`
 
-入口是 [`update_dry_run()`](src/rm_teleop_bridge.cpp#L557)。条件为：
+入口是 [`update_dry_run()`](src/rm_teleop_bridge.cpp#L581)。条件为：
 
 - 真实反馈新鲜；
 - 至少收到一个主臂目标；
@@ -449,7 +449,7 @@ dry_run?
 
 ### 8.2 `trajectory_action`
 
-入口是 [`update_action()`](src/rm_teleop_bridge.cpp#L583)。它采用串行目标策略：
+入口是 [`update_action()`](src/rm_teleop_bridge.cpp#L607)。它采用串行目标策略：
 
 1. 有 Action 正在执行时不发送新 goal；
 2. Action 返回成功后，继续等待真实反馈进入 `0.03 rad` 容差；
@@ -471,7 +471,7 @@ rm_teleop_bridge
 
 ### 8.3 `canfd_stream`
 
-入口是 [`update_canfd()`](src/rm_teleop_bridge.cpp#L656)，每 20 ms 执行：
+入口是 [`update_canfd()`](src/rm_teleop_bridge.cpp#L680)，当前名义周期为 5 ms：
 
 1. 检查 CANFD 端点数量，比较真实位置和 Ruckig 的上一参考位置；
 2. 最大关节误差超过 `0.20 rad` 时跳闸；
@@ -596,7 +596,7 @@ Action 模式检查轨迹的每个离散采样点；CANFD 模式预检候选轨�
 
 | 项目 | 当前值 | 代码效果 |
 | --- | ---: | --- |
-| 控制频率 | 50 Hz | 主桥接 timer 周期 20 ms |
+| 控制频率 | 200 Hz | 主桥接 timer 名义周期 5 ms |
 | 真实反馈超时 | 0.10 s | 约丢失 20 帧 200 Hz 反馈后跳闸 |
 | 主臂目标超时 | 0.20 s | 主臂心跳中断后跳闸 |
 | 软件限位余量 | 0.03 rad | 目标不能贴近 URDF 上下限 |
@@ -606,28 +606,13 @@ Action 模式检查轨迹的每个离散采样点；CANFD 模式预检候选轨�
 | 轨迹采样周期 | 0.02 s | 50 Hz 轨迹点 |
 | 最短轨迹时长 | 0.50 s | 很小动作也至少半秒 |
 | 速度滤波系数 | 0.20 | 位置差分速度的一阶低通 |
-| `canfd_follow` | false | 写入 `Jointpos.follow=false` |
+| `canfd_follow` | true | 写入 `Jointpos.follow=true` |
 | 关节使能检查 | true | 必须收到并保持全使能状态 |
 | 错误状态检查 | true | 必须收到关节和控制器无错误状态 |
 | 六维力保护 | false | 当前不会因六维力阈值跳闸 |
 
-速度限制：
-
-```text
-joint1..3 = 0.20 rad/s
-joint4..5 = 0.25 rad/s
-joint6    = 0.30 rad/s
-```
-
-加速度限制：
-
-```text
-joint1..3 = 0.40 rad/s²
-joint4..5 = 0.50 rad/s²
-joint6    = 0.60 rad/s²
-```
-
-这些是软件遥操作保守值，不是机械臂硬件最大能力。
+六轴软件参考上限一致，速度 `0.60 rad/s`，加速度 `2.0 rad/s²`，
+CANFD 的 Ruckig jerk 上限 `15.0 rad/s³`。
 
 ## 12. 从启动到停止的完整控制流
 

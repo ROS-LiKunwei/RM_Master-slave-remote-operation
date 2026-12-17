@@ -4,12 +4,17 @@ rm_teleop_bridge:
     # RM65 limits from rm_description/urdf/rm_65.urdf. Keep a 0.03 rad software margin.
     lower_limits: [-3.106, -2.2689, -2.356, -3.106, -2.234, -6.28]
     upper_limits: [3.106, 2.2689, 2.356, 3.106, 2.234, 6.28]
-    # Deliberately conservative teleoperation limits, not the URDF hardware maxima.
-    max_velocity: [0.20, 0.20, 0.20, 0.25, 0.25, 0.30]
-    max_acceleration: [0.40, 0.40, 0.40, 0.50, 0.50, 0.60]
+    # Teleoperation reference limits for joint1 through joint6.
+    max_velocity: [0.60, 0.60, 0.60, 0.60, 0.60, 0.60]
+    max_acceleration: [2.0, 2.0, 2.0, 2.0, 2.0, 2.0]
     # CANFD Ruckig jerk limits (rad/s^3) and maximum joint displacement between preview samples.
-    canfd_max_jerk: [2.0, 2.0, 2.0, 2.5, 2.5, 3.0]
+    canfd_max_jerk: [15.0, 15.0, 15.0, 15.0, 15.0, 15.0]
     canfd_collision_joint_step_rad: 0.03
+    # 可选主臂 ABG 前视。首轮实机可通过 launch 参数单独启用。
+    canfd_abg_enabled: false
+    canfd_abg_horizon_s: 0.04
+    canfd_abg_max_offset_rad: 0.015
+    canfd_abg_max_age_s: 0.06
     output_mode: dry_run
     allow_hardware_output: false
     feedback_topic: /joint_states
@@ -17,7 +22,7 @@ rm_teleop_bridge:
     action_name: /rm_group_controller/follow_joint_trajectory
     canfd_topic: /rm_driver/movej_canfd_cmd
     stop_topic: /rm_driver/move_stop_cmd
-    control_rate: 50.0
+    control_rate: 200.0
     feedback_timeout: 0.10
     target_timeout: 0.20
     joint_limit_margin: 0.03
@@ -27,7 +32,7 @@ rm_teleop_bridge:
     trajectory_sample_period: 0.02
     minimum_trajectory_duration: 0.50
     velocity_filter_alpha: 0.20
-    canfd_follow: false
+    canfd_follow: true
     require_enable_feedback: true
     require_error_feedback: true
     enable_force_guard: false

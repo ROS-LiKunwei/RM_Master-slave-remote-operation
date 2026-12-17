@@ -31,6 +31,7 @@
 #include "rm_ros_interfaces/msg/jointpos.hpp"
 #include "rm_ros_interfaces/msg/rmerr.hpp"
 #include "rm_ros_interfaces/msg/sixforce.hpp"
+#include "rm_ruckig_otg/abg_predictor.hpp"
 #include "rm_ruckig_otg/online_trajectory.hpp"
 #include "sensor_msgs/msg/joint_state.hpp"
 #include "srdfdom/model.h"
@@ -113,6 +114,11 @@ public:
       "canfd_max_jerk", {2.0, 2.0, 2.0, 2.5, 2.5, 3.0});
     const double canfd_collision_joint_step_rad =
       declare_parameter<double>("canfd_collision_joint_step_rad", 0.03);
+    const bool canfd_abg_enabled = declare_parameter<bool>("canfd_abg_enabled", false);
+    const double canfd_abg_horizon_s = declare_parameter<double>("canfd_abg_horizon_s", 0.04);
+    const double canfd_abg_max_offset_rad =
+      declare_parameter<double>("canfd_abg_max_offset_rad", 0.015);
+    const double canfd_abg_max_age_s = declare_parameter<double>("canfd_abg_max_age_s", 0.06);
     require_enable_feedback_ = declare_parameter<bool>("require_enable_feedback", true);
     require_error_feedback_ = declare_parameter<bool>("require_error_feedback", true);
     enable_force_guard_ = declare_parameter<bool>("enable_force_guard", false);
@@ -141,6 +147,13 @@ public:
         config.upper[i] -= joint_limit_margin_;
       }
       canfd_otg_ = std::make_unique<rm_ruckig_otg::OnlineTrajectory>(config);
+      if (canfd_abg_enabled) {
+        canfd_abg_ = std::make_unique<rm_ruckig_otg::AbgPredictor>(
+          limits_.max_velocity, limits_.max_acceleration,
+          canfd_abg_horizon_s, canfd_abg_max_offset_rad, canfd_abg_max_age_s);
+        RCLCPP_INFO(get_logger(), "CANFD ABG target prediction enabled (%.3f s horizon)",
+          canfd_abg_horizon_s);
+      }
       RCLCPP_INFO(get_logger(), "CANFD reference generator: Ruckig OTG at %.1f Hz", control_rate_hz_);
     }
 
@@ -329,6 +342,9 @@ private:
     {
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 1000, "Rejected malformed or out-of-limit master target");
+      if (canfd_abg_) {
+        canfd_abg_->clear();
+      }
       return;
     }
     // 这里只检查目标姿态。Ruckig 求解后会另外检查起点到目标之间的采样姿态。
@@ -341,8 +357,13 @@ private:
       return;
     }
     const bool changed = !have_target_ || max_abs_error(position, target_position_) > 1e-8;
+    const auto stamp = now();
+    if (canfd_abg_) {
+      const double dt = have_target_ ? (stamp - last_target_time_).seconds() : 0.0;
+      canfd_abg_->observe(position, dt);
+    }
     target_position_ = position;
-    last_target_time_ = now();
+    last_target_time_ = stamp;
     have_target_ = true;
     if (changed) {
       // 目标序号使 dry_run/Action 只处理真正变化过的新目标。
@@ -510,6 +531,9 @@ private:
         response->message = "cannot enable: measured position outside CANFD soft limits";
         return;
       }
+      if (canfd_abg_) {
+        canfd_abg_->clear();
+      }
     }
     hardware_enabled_ = true;
     last_sent_target_sequence_ = 0;
@@ -668,14 +692,26 @@ private:
     }
     // OTG 通过回调复用桥接器的软限位和 MoveIt 模型。清空上一次拒绝原因。
     last_block_reason_.clear();
-    const auto next = canfd_otg_->step(
-      target_position_, [this](const JointVector & position) {
+    const auto position_check = [this](const JointVector & position) {
         if (!finite_and_within_limits(position, limits_, joint_limit_margin_)) {
           last_block_reason_ = "position outside CANFD soft limits";
           return false;
         }
         return collision_free(position);
-      }, reason);
+      };
+    auto candidate = target_position_;
+    if (canfd_abg_) {
+      candidate = canfd_abg_->goal((now() - last_target_time_).seconds()).value_or(target_position_);
+    }
+    auto next = canfd_otg_->step(candidate, position_check, reason);
+    if (!next && candidate != target_position_) {
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), *get_clock(), 1000, "ABG prediction rejected: %s; using raw target",
+        reason.c_str());
+      canfd_abg_->clear();
+      last_block_reason_.clear();
+      next = canfd_otg_->step(target_position_, position_check, reason);
+    }
     if (!next) {
       if (!last_block_reason_.empty()) {
         reason += ": " + last_block_reason_;
@@ -729,6 +765,9 @@ private:
   {
     if (canfd_otg_) {
       canfd_otg_->clear();
+    }
+    if (canfd_abg_) {
+      canfd_abg_->clear();
     }
     if (active_goal_) {
       action_client_->async_cancel_goal(active_goal_);
@@ -790,6 +829,7 @@ private:
   JointVector target_position_{};
   JointVector last_goal_position_{};
   std::unique_ptr<rm_ruckig_otg::OnlineTrajectory> canfd_otg_;
+  std::unique_ptr<rm_ruckig_otg::AbgPredictor> canfd_abg_;
   bool have_feedback_{false};
   bool have_target_{false};
   bool have_joint_error_feedback_{false};

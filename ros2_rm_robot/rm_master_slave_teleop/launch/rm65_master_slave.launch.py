@@ -77,6 +77,7 @@ def generate_launch_description():
     # 真正的值要到 LaunchDescription 执行、命令行覆盖参数解析完毕后才确定。
     output_mode = LaunchConfiguration("output_mode")
     allow_hardware_output = LaunchConfiguration("allow_hardware_output")
+    canfd_abg_enabled = LaunchConfiguration("canfd_abg_enabled")
     start_rviz = LaunchConfiguration("start_rviz")
 
     # 启动虚拟“主臂”模型的 robot_state_publisher。
@@ -116,6 +117,7 @@ def generate_launch_description():
                 "robot_description": robot_description,
                 "robot_description_semantic": robot_description_semantic,
                 "output_mode": output_mode,
+                "canfd_abg_enabled": ParameterValue(canfd_abg_enabled, value_type=bool),
                 # LaunchConfiguration 通常解析为文本；显式转换为 bool，确保 C++ 节点的
                 # declare_parameter<bool>() 收到真正的布尔参数，而不是字符串。
                 "allow_hardware_output": ParameterValue(
@@ -154,7 +156,7 @@ def generate_launch_description():
     )
 
     # LaunchDescription 中的 Action 通常按列表顺序被访问：先声明参数，再创建节点。
-    # 声明必须覆盖上面 LaunchConfiguration 引用的三个同名参数。
+    # 声明必须覆盖上面 LaunchConfiguration 引用的同名参数。
     return LaunchDescription(
         [
             DeclareLaunchArgument(
@@ -175,6 +177,12 @@ def generate_launch_description():
             ),
             # IfCondition 能识别这里的 "true"/"false" 文本；默认启动 RViz。
             DeclareLaunchArgument("start_rviz", default_value="true"),
+            DeclareLaunchArgument(
+                "canfd_abg_enabled",
+                default_value="false",
+                choices=["true", "false"],
+                description="Enable bounded ABG master target prediction in CANFD mode.",
+            ),
             master_state_publisher,
             bridge,
             master,

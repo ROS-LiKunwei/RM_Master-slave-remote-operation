@@ -28,7 +28,7 @@
                   │
                   ▼
       速度/加速度/关节限位/自碰撞限制
-                  │ 50 Hz Jointpos
+                  │ 200 Hz Jointpos
                   ▼
     /rm_driver/movej_canfd_cmd
                   │
@@ -51,7 +51,7 @@
 | `/udp_publish_node` | 发布关节、使能、错误、力传感器等 UDP 状态 |
 | `/robot_state_publisher` | 使用真实 `/joint_states` 发布真实机械臂 TF |
 | `/rm_rviz_joint_master` | 在 RViz 创建六个黄色关节圆环，并发布主臂目标 |
-| `/rm_teleop_bridge` | 调用 Ruckig 在线规划，通过安全检查后以默认 50 Hz 发布 CANFD 参考 |
+| `/rm_teleop_bridge` | 调用 Ruckig 在线规划，通过安全检查后以配置的 200 Hz 发布 CANFD 参考 |
 
 关键接口：
 
@@ -71,19 +71,16 @@
 
 配置文件为 `config/rm65_teleop.yaml`，默认值包括：
 
-- 输出频率：`50 Hz`；
+- 输出频率：`200 Hz`，名义周期 `5 ms`；
 - 反馈超时：`0.10 s`；
 - 主臂目标超时：`0.20 s`；
 - 最大主从跟踪误差：`0.20 rad`；
 - 关节软件限位额外保留：`0.03 rad`；
-- 关节 1～3 最大速度：`0.20 rad/s`；
-- 关节 4～5 最大速度：`0.25 rad/s`；
-- 关节 6 最大速度：`0.30 rad/s`；
-- 最大加速度：关节 1～3 为 `0.40 rad/s²`，关节 4～5 为 `0.50 rad/s²`，
-  关节 6 为 `0.60 rad/s²`；
-- `canfd_max_jerk`：关节 1～3 为 `2.0 rad/s³`，关节 4～5 为 `2.5 rad/s³`，关节 6 为 `3.0 rad/s³`；
+- 六轴最大速度均为 `0.60 rad/s`，最大加速度均为 `2.0 rad/s²`；
+- CANFD 六轴 jerk 上限均为 `15.0 rad/s³`（`canfd_max_jerk`）；
 - `canfd_collision_joint_step_rad`：候选轨迹自碰撞采样按任一关节每段最多移动 `0.03 rad` 估算；
-- `canfd_follow: false`，该值原样写入驱动消息的 `follow` 字段；
+- 可选的主臂 ABG 预测默认关闭，使用 `canfd_abg_enabled:=true` 启用；
+- `canfd_follow: true`，该值原样写入驱动消息的 `follow` 字段，选择高跟随；
 - `enable_force_guard: false`。
 
 以下任一条件出现时，桥接器会撤销运行时硬件使能，并向
@@ -323,7 +320,41 @@ ros2 topic hz /rm_teleop/debug_joint_command
 ```
 
 只对单个关节做极小幅、低速拖动，先验证方向和跟随关系；不要第一次就同时拖动多个关节，
-也不要靠近软件限位或环境障碍物。正常工作时 CANFD 指令频率约为 `50 Hz`。
+也不要靠近软件限位或环境障碍物。CANFD 指令的名义频率为 `200 Hz`。
+
+### 7.3 实机测试录制与跟踪对比
+
+先在另一个终端录制，再按前面的顺序开始测试。记录器只订阅主臂目标、从臂实际反馈、
+OTG 调试参考和硬件使能状态。录制终端使用与实机节点相同的 ROS 域。
+
+```bash
+source /opt/ros/humble/setup.bash
+source /home/likunwei/rm_ws/install/setup.bash
+ros2 run rm_master_slave_teleop record_tracking.py
+```
+
+默认在 `~/rm_ws_tracking_logs/` 下为每次测试创建新目录。启动时会打印
+`tracking.csv` 的绝对路径。可用 `--ros-args -p output_root:=/绝对路径` 指定保存根目录，
+也可通过 `target_topic`、`feedback_topic`、`reference_topic` 改订阅话题。
+
+实机测试结束后，按第 8 节先停止运动并锁回输出，再在记录终端按 `Ctrl+C`。
+复制记录终端打印的会话目录，执行：
+
+```bash
+ros2 run rm_master_slave_teleop plot_tracking.py /绝对路径/会话目录 --enabled-only
+```
+
+会生成 `tracking_comparison.png` 和 `tracking_metrics.csv`：
+
+- 每轴左栏画主臂目标、从臂实际位置和有数据时的 OTG 参考，灰色区间是桥接器报告已使能的时段。
+- 右栏画实测位置减去目标或参考的误差。默认用记录器统一接收时间对齐，只在相邻目标样本间隔
+  不超过 `0.10 s` 时插值，跳过断流和重叠范围之外的数据。原始 CSV 也保留消息时间戳备查。
+- 统计表逐关节给出有效样本数、MAE、RMSE 和最大绝对误差，单位均为 rad。
+  `--enabled-only` 只显示和统计硬件使能期间的数据，横轴从首次使能开始计时。
+  若多次使能，中间的禁用时段保留时间间隔但不画数据。离线回放未录到使能时可去掉该选项。
+
+对比实际位置与主臂目标可以看整条链路的跟随情况。对比实际位置与 OTG 参考可以单独看
+从臂跟踪参考的表现。记录时间是 ROS 消息到达记录进程的时间，误差图不等同于硬件级同步延迟测量。
 
 ## 8. 正常停止顺序
 
@@ -394,7 +425,7 @@ ros2 topic echo /rm_teleop/status --once
 RM65-6F CANFD 主从方案的关键约束是：
 
 ```text
-驱动独占 + 200 Hz 新鲜反馈 + 50 Hz 限速输出
+驱动独占 + 约 200 Hz 新鲜反馈 + 200 Hz 高跟随参考
 + 启动许可 + 运行时服务锁 + 主臂心跳
 + 关节使能/错误/限位/自碰撞/跟踪误差检查
 ```

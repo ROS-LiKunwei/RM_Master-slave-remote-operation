@@ -7,11 +7,11 @@
 | 代码入口 | 看什么 |
 | --- | --- |
 | [publish_target_heartbeat()](../ros2_rm_robot/rm_master_slave_teleop/src/rm_rviz_joint_master.cpp#L526) | RViz 主臂如何发布目标心跳 |
-| [on_feedback()](../ros2_rm_robot/rm_master_slave_teleop/src/rm_teleop_bridge.cpp#L298) 和 [on_target()](../ros2_rm_robot/rm_master_slave_teleop/src/rm_teleop_bridge.cpp#L322) | 从臂反馈与主臂目标怎样进入桥接器 |
-| [set_hardware_enabled()](../ros2_rm_robot/rm_master_slave_teleop/src/rm_teleop_bridge.cpp#L452) | 解锁检查与初始状态 |
-| [update_canfd()](../ros2_rm_robot/rm_master_slave_teleop/src/rm_teleop_bridge.cpp#L656) | 每周期何时求解、检查、发点或跳闸 |
+| [on_feedback()](../ros2_rm_robot/rm_master_slave_teleop/src/rm_teleop_bridge.cpp#L311) 和 [on_target()](../ros2_rm_robot/rm_master_slave_teleop/src/rm_teleop_bridge.cpp#L335) | 从臂反馈与主臂目标怎样进入桥接器 |
+| [set_hardware_enabled()](../ros2_rm_robot/rm_master_slave_teleop/src/rm_teleop_bridge.cpp#L473) | 解锁检查与初始状态 |
+| [update_canfd()](../ros2_rm_robot/rm_master_slave_teleop/src/rm_teleop_bridge.cpp#L680) | 每周期何时求解、检查、发点或跳闸 |
 | [OnlineTrajectory 接口](include/rm_ruckig_otg/online_trajectory.hpp) | 六轴输入、参考状态和碰撞回调接口 |
-| [step()](src/online_trajectory.cpp#L134) 和 [accept_goal()](src/online_trajectory.cpp#L71) | 目标切换、轨迹预检、逐周期取样 |
+| [step()](src/online_trajectory.cpp#L138) 和 [accept_goal()](src/online_trajectory.cpp#L71) | 目标切换、轨迹预检、逐周期取样 |
 
 ## 1. 从拖动圆环到控制器收到位置点
 
@@ -19,7 +19,7 @@
 flowchart TD
     RV["RViz 主臂拖动圆环"] --> GT["目标心跳 JointState<br/>/rm_teleop/master/target"]
     GT --> TG["on_target：接受最新六轴位置"]
-    FB["从臂实测 JointState<br/>/joint_states"] --> UP["桥接器 CANFD 定时器<br/>默认每 20 ms"]
+    FB["从臂实测 JointState<br/>/joint_states"] --> UP["桥接器 CANFD 定时器<br/>名义周期 5 ms"]
     TG --> UP
     EN["运行时硬件使能"] --> UP
     UP --> OTG["OTG：目标变化时重规划<br/>每周期在已验轨迹上取一个点"]
@@ -61,11 +61,11 @@ q(t)&=q_0+v_0t+\tfrac12 a_0t^2+\tfrac16 jt^3
 
 1. 每轴考虑是否需要制动前段，再求可行的极值轮廓和独立最短时间。底层会按哪些速度或加速度边界被触及，计算对应分段持续时间。
 2. 多轴协调时，结合各轴的最短时间和不可行的时长区间选择公共时长。需要同步的轴再求给定时长的轮廓。 [论文的算法章节](https://www.roboticsproceedings.org/rss17/p015.pdf)
-3. 本机安装的是 Ruckig `0.9.2`。当前输入选择 `TimeIfNecessary`，且终点速度、加速度都为零。因此较早完成的轴可以提前停在目标，整组轨迹时间仍覆盖最慢完成的轴。不要把这个设置理解成六轴严格同时到达。
+3. 本机安装的是 Ruckig `0.9.2`。当前使用 `Synchronization::Time`，每次重规划给各运动轴分配相同的终止时刻，使它们同时达到目标位置和零终点速度、加速度。已经处于目标且静止的轴可以原地保持。同步的是参考轨迹，实测关节何时到位还取决于驱动跟踪和负载。
 
 上述底层求解由系统的 `libruckig.so` 完成。本机可从 `/opt/ros/humble/include/ruckig/ruckig.hpp` 的 `calculate()` 追到 `calculator_target.hpp`，再看 `position.hpp` 里的 `PositionStep1` 和 `PositionStep2` 入口。项目层 `accept_goal()` 负责组装输入与验收求解结果。 [Ruckig 的计算与采样接口](https://docs.ruckig.com/example_02.html)
 
-举关节 1 的一个计算例子。假设从静止开始，首段 jerk 取正上限 `2.0 rad/s³` 并覆盖首个 `0.02 s`，则第一点相对起始姿态的变化约为 `2.67×10⁻⁶ rad`，此时参考速度约为 `0.0004 rad/s`，加速度为 `0.04 rad/s²`。这是恒定 jerk 段的示例，具体轨迹的段长和首点由求解器决定。
+举关节 1 的一个计算例子。假设从静止开始，首段 jerk 取正上限 `15.0 rad/s³` 并覆盖首个 `0.02 s`，则第一点相对起始姿态的变化约为 `2.0×10⁻⁵ rad`，此时参考速度约为 `0.003 rad/s`，加速度为 `0.30 rad/s²`。这是恒定 jerk 段的示例，具体轨迹的段长和首点由求解器决定。
 
 ## 3. 实现走读
 
@@ -83,7 +83,7 @@ q(t)&=q_0+v_0t+\tfrac12 a_0t^2+\tfrac16 jt^3
 4. 每次按 `t_next = min(t + cycle_s, T)` 取样，用 `trajectory_.at_time()` 从同一条已验轨迹得到下一组 `q/v/a`。库复查参考速度、加速度、位置及碰撞回调。jerk 约束来自求解器输入。检查通过后更新参考状态。目标一直相同时，轨迹到终点后持续输出静止的终点参考。
 5. 候选预检可能占用控制周期，桥接器在发点前再检查反馈和目标是否超时，以及 CANFD 端点是否还符合要求。通过后先发布调试参考，再发 CANFD 位置点。
 
-有一处实现细节值得对照原工程。aerial-robotic-arm 的节点使用 `calculate()` 预览、`update()` 取下一个状态，并带 ABG 预测和 safe hold。RM65 版对已验候选直接 `at_time()`，以最后一次接受的参考 `q/v/a` 衔接新轨迹，目标沿用 RViz 位置。退出动作由 RM65 桥接器原有的跳闸和驱动停止请求负责。
+原工程使用 `calculate()` 预览、`update()` 取下一个状态。RM65 版直接对已验候选调用 `at_time()`，以最后一次接受的参考 `q/v/a` 衔接新轨迹。退出动作由 RM65 桥接器的跳闸和驱动停止请求负责。
 
 ### 3.3 运动中反向会发生什么
 
@@ -104,16 +104,27 @@ q(t)&=q_0+v_0t+\tfrac12 a_0t^2+\tfrac16 jt^3
 
 ## 4. 当前配置与观测
 
+### 4.1 可选的主臂 ABG 预测
+
+CANFD 支持用 `canfd_abg_enabled:=true` 显式启用预测，默认关闭，便于首次调试对照。滤波器只接收已通过桥接器检查的主臂位置，使用相邻合法消息的本机接收间隔。先按常加速度模型预测当前状态，再用位置残差 `e = q_raw - q_pred` 分别以 `αe`、`βe/Δt`、`2γe/Δt²` 校正位置、速度和加速度。它不使用主臂消息中的速度字段，也不改变从臂反馈状态。
+
+前视位置以原始位置为基准，使用 `v_est × h + 0.5 × a_est × h²` 沿最近观测方向前移，默认前视 `0.04 s`、每轴最多 `0.015 rad`。静止目标、反向首帧、反馈无效或预测时间超过 `0.06 s` 时使用原始目标。预测候选接受与普通候选相同的软限位及自碰撞预检，预测被拒绝时重新尝试原始目标；原始候选也被拒绝才走跳闸。两种候选都保持六轴时间同步及零终点速度、加速度。
+
+### 4.2 参数和观测
+
 默认值来自 [rm65_teleop.yaml](../ros2_rm_robot/rm_master_slave_teleop/config/rm65_teleop.yaml)。在 CANFD 分支，周期由 `control_rate` 决定。`trajectory_sample_period` 属于已有的完整轨迹生成器。
 
 | 参数 | 默认值与含义 |
 | --- | --- |
-| `control_rate` | `50 Hz`，名义周期 `0.02 s` |
-| `max_velocity` | `[0.20, 0.20, 0.20, 0.25, 0.25, 0.30] rad/s` |
-| `max_acceleration` | `[0.40, 0.40, 0.40, 0.50, 0.50, 0.60] rad/s²` |
-| `canfd_max_jerk` | `[2.0, 2.0, 2.0, 2.5, 2.5, 3.0] rad/s³` |
+| `control_rate` | `200 Hz`，名义周期 `0.005 s` |
+| `max_velocity` | 六轴均为 `0.60 rad/s` |
+| `max_acceleration` | 六轴均为 `2.0 rad/s²` |
+| `canfd_max_jerk` | 六轴均为 `15.0 rad/s³` |
 | `joint_limit_margin` | `0.03 rad`，关节位置限位的内缩余量 |
 | `canfd_collision_joint_step_rad` | `0.03 rad`，用于估算预检采样间隔 |
+| `canfd_abg_enabled` | `false`，使用 launch 参数显式启用 |
+| `canfd_abg_horizon_s` / `canfd_abg_max_age_s` | `0.04 s` 前视 / `0.06 s` 预测有效期 |
+| `canfd_abg_max_offset_rad` | `0.015 rad`，每轴最大预测偏移 |
 | `feedback_timeout` / `target_timeout` | `0.10 s` / `0.20 s` |
 | `max_tracking_error` | `0.20 rad`，任一轴上一参考与实测位置的最大允许偏差 |
 
@@ -137,6 +148,6 @@ colcon test --packages-select rm_ruckig_otg rm_master_slave_teleop
 colcon test-result --verbose
 ```
 
-[OTG 单元测试](test/test_online_trajectory.cpp) 可作为代码入口。它们覆盖六轴目标、运动中换向、参考速度与加速度上限、相邻采样的加速度差、终点收敛、预检拒绝、停止后的重新初始化和采样预算。相邻采样的加速度差能检查参考状态序列的 jerk 约束，测试没有直接测量实机执行间隔或驱动内部加速度。
+[OTG 单元测试](test/test_online_trajectory.cpp) 可作为代码入口。它们覆盖不同位移的六轴同时到位、运动中换向、参考速度与加速度上限、相邻采样的加速度差、终点收敛、预检拒绝、停止后的重新初始化和采样预算。相邻采样的加速度差能检查参考状态序列的 jerk 约束，测试没有直接测量实机执行间隔或驱动内部加速度。
 
 此前用隔离 ROS 域和模拟驱动走通了 CANFD 指令、目标超时停止、重新使能及第二发布者跳闸。真实机械臂的跟随误差、实际发送抖动、制动响应和环境安全仍需现场验证。现场步骤见 [CANFD 操作文档](../ros2_rm_robot/rm_master_slave_teleop/README_CANFD_CN.md)。

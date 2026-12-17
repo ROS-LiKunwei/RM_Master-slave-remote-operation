@@ -4,7 +4,7 @@
 它使用 RViz 中的 RM65-6FB 虚拟模型作为主臂，以真实机械臂作为从臂，支持以下两种输出后端：
 
 - `trajectory_action`：通过 `FollowJointTrajectory` 串行发送完整轨迹；
-- `canfd_stream`：用 `rm_ruckig_otg` 在线生成受速度、加速度和 jerk 约束的参考，以默认 50 Hz 向 `/rm_driver/movej_canfd_cmd` 发送关节位置点。
+- `canfd_stream`：用 `rm_ruckig_otg` 在线生成受速度、加速度和 jerk 约束的参考，以配置的 200 Hz 向 `/rm_driver/movej_canfd_cmd` 发送关节位置点。
 
 ## 主要功能
 

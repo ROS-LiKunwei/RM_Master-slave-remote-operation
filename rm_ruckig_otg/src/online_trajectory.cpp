@@ -83,7 +83,7 @@ bool OnlineTrajectory::accept_goal(
   input.max_velocity = config_.max_velocity;
   input.max_acceleration = config_.max_acceleration;
   input.max_jerk = config_.max_jerk;
-  input.synchronization = ruckig::Synchronization::TimeIfNecessary;
+  input.synchronization = ruckig::Synchronization::Time;  // 各运动轴共用同一个终止时刻。
 
   // 移植 min_snap 的求解和预检思路。求解器生成可按时间采样的候选轨迹；
   // 通过预检后直接采样同一条轨迹，无需用 update() 再求解一次。
@@ -131,14 +131,20 @@ bool OnlineTrajectory::accept_goal(
   return true;
 }
 
+/*
+  接收当前的六轴目标，算出下一个控制周期的参考状态。
+  目标变化时，它先重新规划；目标没变时，它沿用已通过检查的轨迹，只取下一个点。
+*/
 std::optional<State> OnlineTrajectory::step(
   const JointVector & goal, const PositionCheck & collision_free, std::string & reason)
 {
   reason.clear();
+  // 检查OTG是否初始化，以及目标是否超出软限制。
   if (!initialized_ || !within_limits(goal)) {
     reason = "Ruckig state not initialized or goal outside soft limits";
     return std::nullopt;
   }
+  // 比较最新目标goal与当前轨迹的缓存目标goal_，判断是否需要重新规划。
   if (!goal_ || !std::equal(goal.begin(), goal.end(), goal_->begin(),
       [](double a, double b) {return std::abs(a - b) <= kGoalTolerance;}))
   {
@@ -146,10 +152,12 @@ std::optional<State> OnlineTrajectory::step(
       return std::nullopt;
     }
   }
-  // 每次只推进一个控制周期，到达轨迹终点后继续取终点状态。
+  // 每次只推进一个控制周期，到达轨迹终点后继续取终点状态。到达轨迹末尾后，继续取终点状态。
   const double next_time = std::min(time_s_ + config_.cycle_s, trajectory_.get_duration());
   State next;
   trajectory_.at_time(next_time, next.position, next.velocity, next.acceleration);
+  // 检查新点的速度、加速度、位置和自碰撞。都通过才更新 state_ 和 time_s_，并返回 next。
+  // 失败时，参考状态不会推进，桥接器收到空值后会走跳闸分支。
   for (std::size_t i = 0; i < kAxes; ++i) {
     if (!std::isfinite(next.velocity[i]) || !std::isfinite(next.acceleration[i]) ||
       std::abs(next.velocity[i]) > config_.max_velocity[i] + kNumericTolerance ||

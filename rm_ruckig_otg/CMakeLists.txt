@@ -4,7 +4,7 @@ project(rm_ruckig_otg)
 find_package(ament_cmake REQUIRED)
 find_package(ruckig REQUIRED)
 
-add_library(rm_ruckig_otg SHARED src/online_trajectory.cpp)
+add_library(rm_ruckig_otg SHARED src/online_trajectory.cpp src/abg_predictor.cpp)
 target_compile_features(rm_ruckig_otg PUBLIC cxx_std_17)
 target_include_directories(rm_ruckig_otg PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

@@ -1,4 +1,5 @@
 #include "rm_ruckig_otg/online_trajectory.hpp"
+#include "rm_ruckig_otg/abg_predictor.hpp"
 
 #include <cmath>
 #include <limits>
@@ -27,6 +28,84 @@ Config config()
 }
 
 bool accept(const JointVector &) {return true;}
+
+TEST(AbgPredictor, BoundedLeadStopsAndDropsStalePrediction)
+{
+  const auto limits = config();
+  AbgPredictor predictor(limits.max_velocity, limits.max_acceleration, 0.04, 0.003, 0.06);
+  JointVector position{};
+  EXPECT_FALSE(predictor.goal(0.0));
+  predictor.observe(position, 0.0);
+  for (int i = 0; i < 30; ++i) {
+    position[0] += 0.002;
+    position[1] -= 0.002;
+    predictor.observe(position, kCycle);
+  }
+  const auto lead = predictor.goal(0.02);
+  ASSERT_TRUE(lead);
+  EXPECT_NEAR((*lead)[0] - position[0], 0.003, 1e-9);
+  EXPECT_NEAR(position[1] - (*lead)[1], 0.003, 1e-9);
+  EXPECT_DOUBLE_EQ((*lead)[2], position[2]);
+  EXPECT_FALSE(predictor.goal(0.061));
+
+  predictor.observe(position, kCycle);
+  ASSERT_TRUE(predictor.goal(0.0));
+  EXPECT_EQ(*predictor.goal(0.0), position);
+  predictor.clear();
+  EXPECT_FALSE(predictor.goal(0.0));
+}
+
+TEST(AbgPredictor, ReversalAndMissingSamplesReinitializePrediction)
+{
+  const auto limits = config();
+  AbgPredictor predictor(limits.max_velocity, limits.max_acceleration, 0.04, 0.015, 0.06);
+  JointVector position{};
+  predictor.observe(position, 0.0);
+  for (int i = 0; i < 10; ++i) {
+    position[0] += 0.002;
+    predictor.observe(position, kCycle);
+  }
+  position[0] -= 0.002;
+  predictor.observe(position, kCycle);
+  ASSERT_TRUE(predictor.goal(0.0));
+  EXPECT_EQ(*predictor.goal(0.0), position);
+  for (int i = 0; i < 10; ++i) {
+    position[0] -= 0.002;
+    predictor.observe(position, kCycle);
+  }
+  ASSERT_TRUE(predictor.goal(0.0));
+  EXPECT_LT((*predictor.goal(0.0))[0], position[0]);
+  position[0] -= 0.01;
+  predictor.observe(position, 0.08);
+  ASSERT_TRUE(predictor.goal(0.0));
+  EXPECT_EQ(*predictor.goal(0.0), position);
+}
+
+TEST(OnlineTrajectory, SynchronizesArrivalForDifferentJointDisplacements)
+{
+  OnlineTrajectory otg(config());
+  ASSERT_TRUE(otg.reset({}));
+  const JointVector goal{0.40, -0.05, 0.12, -0.26, 0.31, -0.17};
+  std::array<int, kAxes> arrival_cycle{};
+  std::string reason;
+  for (int cycle = 1; cycle <= 250; ++cycle) {
+    const auto next = otg.step(goal, accept, reason);
+    ASSERT_TRUE(next.has_value()) << reason;
+    for (std::size_t i = 0; i < kAxes; ++i) {
+      if (arrival_cycle[i] == 0 &&
+        std::abs(next->position[i] - goal[i]) < 1e-9 &&
+        std::abs(next->velocity[i]) < 1e-9 &&
+        std::abs(next->acceleration[i]) < 1e-9)
+      {
+        arrival_cycle[i] = cycle;
+      }
+    }
+  }
+  ASSERT_GT(arrival_cycle[0], 0);
+  for (std::size_t i = 1; i < kAxes; ++i) {
+    EXPECT_EQ(arrival_cycle[i], arrival_cycle[0]) << "joint " << i + 1;
+  }
+}
 
 TEST(OnlineTrajectory, TracksChangingTargetsWithThirdOrderLimitsAndSettles)
 {
