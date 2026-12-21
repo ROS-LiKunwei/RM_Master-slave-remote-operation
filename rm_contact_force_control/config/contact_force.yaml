@@ -1,0 +1,30 @@
+rm_contact_force:
+  ros__parameters:
+    # Set the actual sensor and output frames before processing force feedback.
+    input_type: sixforce
+    wrench_topic: /rm_driver/udp_six_force
+    sensor_frame: force_sensor
+    control_frame: force_sensor
+    force_scale: 1.0
+    torque_scale: 1.0
+    payload_mass_kg: 0.0
+    payload_com_sensor_m: [0.0, 0.0, 0.0]
+    gravity_frame: world
+    estimate_base_gravity: false
+    payload_file: ""
+    payload_samples_per_pose: 100
+    payload_capture_timeout_s: 3.0
+    payload_max_motion_deg: 0.5
+    payload_max_translation_m: 0.001
+    payload_residual_force_n: 2.0
+    payload_residual_torque_nm: 0.20
+    max_sync_s: 0.04
+    cutoff_hz: 15.0
+    timeout_s: 0.10
+    tare_samples: 100
+    tare_force_std_n: 0.25
+    tare_torque_std_nm: 0.03
+    hard_force_n: 200.0
+    hard_torque_nm: 7.0
+    max_raw_axis_force_n: 200.0
+    max_raw_axis_torque_nm: 7.0
