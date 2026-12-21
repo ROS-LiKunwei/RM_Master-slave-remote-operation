@@ -590,3 +590,29 @@ ros2 run rm_master_slave_teleop run_validation_trajectory.py --ros-args \
 ```
 
 CSV 的直线是目标末端路径。CANFD 桥仍用连续的 Ruckig 关节参考，因此从臂实际的笛卡尔路径需用反馈做正运动学评估。画图用 `plot_tracking.py --enabled-only`，阶跃专用的 `--validation` 依赖三次阶跃目标变化。
+## 14. 任意方向接触限力
+
+CANFD 桥用补偿后的三轴力限制压入方向的运动。合力首次达到预警值时开始限制局部 TCP 候选的压入分量，短暂回落至预警值以下也继续限力。预警阶段保留操作者的局部退让、切向运动与姿态变化。
+
+合力达到调节上限时，桥锁定当时的反力方向与上一拍参考姿态，沿反力方向生成相距 1 mm 的固定目标。Ruckig 从当前参考的关节位置、速度和加速度求解到该目标的轨迹。到达后保持，直到合力低于或等于释放门限满 40 ms 且主臂目标位于卸载侧。制动预算为正时，桥检查换向前的时间，以及参考和反馈相对各自退让起点的压入位移。参考换向后若重新压入超出容差，桥请求停止。制动预算默认均为零，保留严格的压入检查。
+
+启动时继续用已验证的负载标定配置 `rm_contact_force`，并令滤波力和力矩以 `Link6` 表达。桥订阅 `/rm_contact_force/filtered_wrench` 与 `/rm_contact_force/status`，使用实测从臂姿态将反力方向转到 `base_link`。力控状态须有效并报告 `payload_identified=True`，标定状态和测力的时间戳须在 `100 ms` 内。反馈失效、逆运动学失败或停止门限触发时，桥撤销硬件使能。ABG 回退后的目标也会经过相同的限力处理。
+
+| `bridge_config` 中的参数 | 用途 |
+|---|---|
+| `canfd_contact_force_limit_enabled` | 当前 YAML 为 `true`，在 `canfd_stream` 模式启用任意方向限力。 |
+| `canfd_contact_enter_n` / `canfd_contact_exit_n` | 当前 YAML 为 `5 N / 1 N`。合力连续达到进入门限 `100 ms` 确认接触，连续低于或等于退出门限 `40 ms` 确认释放。接触计时用于状态观测，预警与停止判定逐帧生效。 |
+| `canfd_contact_warning_n` | 当前为 `8 N`，从此合力开始减小加压速度。 |
+| `canfd_contact_limit_n` | 当前为 `15 N`，达到时触发主动退让。 |
+| `canfd_contact_braking_distance_m` / `canfd_contact_braking_time_s` | 制动期间的压入位移和换向时间预算，单位分别为 m 和 s。两项默认均为 `0.0`，使用非零预算时两项均须设置。 |
+| `canfd_contact_stop_n` / `canfd_contact_stop_torque_nm` | 当前为 `30 N / 7 N·m`。合力或合力矩任一达到对应门限即请求停止。 |
+| `canfd_contact_tcp_offset_m` | 控制点相对 `Link6` 原点的三维偏移，用 `Link6` 坐标表示，单位 m。当前为 `[0.0, 0.0, 0.0]`，限力计算使用 `Link6` 原点。 |
+
+本轮 min-snap 返程试验以 `Link6` 原点为控制点，与轨迹的末端参考点一致。需要控制工具尖端时，可在任务 YAML 中填入该尖端相对 `Link6` 的实测偏移，并通过 `bridge_config:=...` 加载。`200 N` 和 `7 N·m` 是传感器额定量程。任务限值应覆盖代表性的轴向、侧向和斜向接触，并验证停止前峰值及卸载响应。多点接触或缠绕时，六维传感器反映的是合力和合力矩，实际受力点仍与工具及工况有关。
+
+录包结束后，可在同一时间轴绘制原始与滤波后的力、力矩，以及硬件使能、接触确认和停止请求。`--limits` 按本轮配置依次传入接触确认、预警、调节上限、停止力和停止力矩，图保存到录包目录的上一级。
+
+```bash
+ros2 run rm_master_slave_teleop plot_contact_force_bag.py "$RUN_DIR/contact_bag" \
+  --limits 5 8 15 30 7
+```

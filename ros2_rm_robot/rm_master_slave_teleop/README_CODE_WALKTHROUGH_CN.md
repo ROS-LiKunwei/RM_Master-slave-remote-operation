@@ -8,13 +8,14 @@
 3. `dry_run`、`FollowJointTrajectory`、CANFD 三种模式分别走哪条代码路径？
 4. 速度、加速度、关节限位、自碰撞和错误状态在哪里检查？
 5. 哪些安全能力已经实现，哪些仍依赖现场和人工检查？
+6. 一帧六维力如何改变下一拍的 CANFD 目标？见[任意方向接触限力走读](#84-任意方向接触限力走读)。
 
 本文只解释当前代码，不把尚未实现的能力算作已有保护。实际启动和真机操作请同时阅读
 [CANFD 透传操作文档](README_CANFD_CN.md)。
 
 ## 1. 先建立整体心智模型
 
-这个包不是笛卡尔主从，也不求逆解。主臂和从臂使用同一套 RM65 六关节模型，核心关系是：
+主臂和从臂使用同一套 RM65 六关节模型。常规主从输入和输出都是六关节位置。CANFD 开启任意方向限力时，桥在内部将局部关节目标映射到 TCP，沿实测反力修正后再用局部逆运动学返回关节空间。
 
 ```text
 主臂目标 q_master[6]  →  安全桥接器  →  从臂目标 q_slave[6]
@@ -27,6 +28,8 @@ flowchart LR
     A["真实 RM65 UDP 反馈"] -->|"/joint_states 约 200 Hz"| B["RVizJointMaster"]
     A -->|"关节位置"| C["TeleopBridge"]
     D["关节使能/错误/六维力"] --> C
+    A -->|"原始六维力"| W["rm_contact_force 补偿与滤波"]
+    W -->|"滤波六维力和标定状态"| C
     B -->|"/rm_teleop/master/target 50 Hz"| C
     C --> E{"output_mode"}
     E -->|"dry_run"| F["/rm_teleop/debug_trajectory"]
@@ -55,13 +58,16 @@ flowchart LR
 | 6 | [`src/teleop_core.cpp`](src/teleop_core.cpp) | 消息解码、轨迹生成和旧版单步限速工具 |
 | 7 | [`test/test_teleop_core.cpp`](test/test_teleop_core.cpp) | 纯算法单元测试 |
 | 8 | [`rviz/rm65_master_slave.rviz`](rviz/rm65_master_slave.rviz) | 真实模型、主臂模型和交互标记显示配置 |
+| 9 | [`src/contact_force_limit.cpp`](src/contact_force_limit.cpp) | 实测反力方向上的 TCP 位移约束与局部逆解 |
+| 10 | [`rm_contact_force_control/node.py`](../../rm_contact_force_control/rm_contact_force_control/node.py) | 六维力输入、重力补偿、零偏、滤波和逐帧输出 |
 
-`CMakeLists.txt` 生成两个可执行程序和一个算法库：
+`CMakeLists.txt` 生成遥操作节点、笛卡尔验证轨迹工具和算法库：
 
 ```text
 teleop_core              纯算法静态/共享库接口
 rm_rviz_joint_master     RViz 虚拟主臂节点
 rm_teleop_bridge         安全桥接和真机输出节点
+plan_cartesian_validation 笛卡尔验证轨迹离线工具
 ```
 
 所有 C++ 目标使用 C++17，并开启 `-Wall -Wextra -Wpedantic`。
@@ -140,7 +146,7 @@ velocity = [dq1, dq2, dq3, dq4, dq5, dq6]        # 可选
 
 ### 4.2 CANFD 输出：`rm_ros_interfaces/msg/Jointpos`
 
-[`update_canfd()`](src/rm_teleop_bridge.cpp#L680) 填入：
+[`update_canfd()`](src/rm_teleop_bridge.cpp#L896) 填入：
 
 ```text
 joint  = next[6]       # 本周期限速后的六关节位置
@@ -160,7 +166,9 @@ dof    = 6
 | `/rm_driver/udp_joint_en_flag` | 六关节是否全部使能 |
 | `/rm_driver/udp_joint_error_code` | 六关节错误码是否全部为 0 |
 | `/rm_driver/udp_rm_err` | 控制器错误是否为空/为 0 |
-| `/rm_driver/udp_six_force` | 可选六维力保护 |
+| `/rm_driver/udp_six_force` | 原始三轴力与力矩，用于可选超限保护，也供力控节点处理 |
+| `/rm_contact_force/filtered_wrench` | 补偿后的 `WrenchStamped`，开启 CANFD 任意方向限力后由桥订阅 |
+| `/rm_contact_force/status` | 负载标定可用性与反馈异常状态 |
 
 ## 5. RViz 主臂节点逐段走读
 
@@ -286,7 +294,7 @@ CANFD 的速度、加速度和 jerk 约束由 `rm_ruckig_otg` 处理。Action �
 
 ### 6.1 构造阶段
 
-[`TeleopBridge()`](src/rm_teleop_bridge.cpp#L57) 依次完成：
+[`TeleopBridge()`](src/rm_teleop_bridge.cpp#L60) 依次完成：
 
 1. 读取并验证 6 个关节名和四组限位数组；
 2. 检查 `output_mode` 只能是三种合法值；
@@ -303,28 +311,18 @@ CANFD publisher 和 Action client 在构造时都会创建，但“接口存在�
 
 ### 6.2 反馈回调
 
-[`on_feedback()`](src/rm_teleop_bridge.cpp#L311) 调用共享函数 `decode_joint_state()`，按名称得到：
+[`on_feedback()`](src/rm_teleop_bridge.cpp#L317) 调用共享函数 `decode_joint_state()`，按名称得到：
 
 ```text
 measured_position[6]
 ```
 
-因为真实 `/joint_states.velocity` 当前可能为空，代码用相邻位置差估计速度：
-
-```text
-raw_velocity = (q_now - q_last) / dt
-filtered = alpha × raw + (1 - alpha) × previous_filtered
-alpha = 0.20
-```
-
-当前 `measured_velocity_` 只被更新和保存，**没有参与跟踪误差、使能条件或输出计算**。
-CANFD 跟踪检查比较的是“测量位置”和“内部流状态位置”。
-
-每次解除 CANFD 硬件锁时，Ruckig 参考位置以最新实测位置初始化。
+CANFD 跟踪检查比较实测关节位置和上一拍 Ruckig 参考位置。每次解除 CANFD 硬件锁时，
+Ruckig 以最新实测位置初始化，初始参考速度和加速度为零。
 
 ### 6.3 主臂目标回调
 
-[`on_target()`](src/rm_teleop_bridge.cpp#L335) 依次检查：
+[`on_target()`](src/rm_teleop_bridge.cpp#L330) 依次检查：
 
 1. 六关节消息完整、无重复、数值有限；
 2. 目标位于软件限位内，并额外保留 `0.03 rad` 边界；
@@ -342,9 +340,7 @@ CANFD 跟踪检查比较的是“测量位置”和“内部流状态位置”�
 - 任一关节未使能：活动状态下跳闸；
 - 开启力保护后，计算三维力和三维力矩的欧氏模长，超过阈值则跳闸。
 
-当前代码只记录“是否收到过”使能和错误反馈，以及最新布尔结果；它没有为这三类消息单独维护
-超时时间。也就是说，`/joint_states` 和主臂目标有明确新鲜度检查，但使能/错误状态没有独立的
-stale timeout。六维力保护默认关闭，开启后也没有单独的力消息新鲜度检查。
+关节使能、错误反馈和 `on_force()` 的原始六维力超限检查按消息到达时处理，独立超时检查覆盖 `/joint_states` 和主臂目标。启用任意方向限力时，桥还要求滤波六维力和负载标定状态都在 `100 ms` 内。
 
 ## 7. 双重互锁和安全状态机
 
@@ -368,17 +364,18 @@ AND safety_ready() == true
 
 ### 7.2 `safety_ready()` 检查什么
 
-[`safety_ready()`](src/rm_teleop_bridge.cpp#L440) 按顺序检查：
+[`safety_ready()`](src/rm_teleop_bridge.cpp#L584) 按顺序检查：
 
 1. 最近一次接受的关节反馈未超过 `feedback_timeout`（默认 `0.10 s`）；
 2. 最近一次接受的主臂目标未超过 `target_timeout`（默认 `0.20 s`）；
 3. 当 `require_enable_feedback=true` 时，已收到关节使能反馈且六个关节均已使能；
 4. 当 `require_error_feedback=true` 时，已收到两类错误反馈且最近一次均无故障；
 5. 真实测量位置仍在配置关节限位内。
+6. CANFD 任意方向限力启用时，有近期有效的滤波六维力和负载标定状态，且合力、合力矩低于任务停止门限。
 
 ### 7.3 解锁服务
 
-[`set_hardware_enabled(true)`](src/rm_teleop_bridge.cpp#L473) 在上述检查之外还验证：
+[`set_hardware_enabled(true)`](src/rm_teleop_bridge.cpp#L629) 在上述检查之外还验证：
 
 - `dry_run` 永远拒绝解锁；
 - `allow_hardware_output=false` 时拒绝；
@@ -406,7 +403,7 @@ CANFD 模式必须恰好只有 `/rm_teleop_bridge` 一个发布者和 `/rm_drive
 
 ### 7.4 主循环
 
-[`update()`](src/rm_teleop_bridge.cpp#L547) 按配置周期执行（当前名义周期为 5 ms）：
+[`update()`](src/rm_teleop_bridge.cpp#L704) 按配置周期执行（当前名义周期为 5 ms）：
 
 ```text
 dry_run?
@@ -418,7 +415,7 @@ dry_run?
 
 ### 7.5 跳闸和停止
 
-[`trip()`](src/rm_teleop_bridge.cpp#L750) 在活动状态下：
+[`trip()`](src/rm_teleop_bridge.cpp#L1052) 在活动状态下：
 
 1. `hardware_enabled=false`；
 2. 若存在 Action goal，则异步取消；
@@ -433,7 +430,7 @@ dry_run?
 
 ### 8.1 `dry_run`
 
-入口是 [`update_dry_run()`](src/rm_teleop_bridge.cpp#L581)。条件为：
+入口是 [`update_dry_run()`](src/rm_teleop_bridge.cpp#L738)。条件为：
 
 - 真实反馈新鲜；
 - 至少收到一个主臂目标；
@@ -449,7 +446,7 @@ dry_run?
 
 ### 8.2 `trajectory_action`
 
-入口是 [`update_action()`](src/rm_teleop_bridge.cpp#L607)。它采用串行目标策略：
+入口是 [`update_action()`](src/rm_teleop_bridge.cpp#L764)。它采用串行目标策略：
 
 1. 有 Action 正在执行时不发送新 goal；
 2. Action 返回成功后，继续等待真实反馈进入 `0.03 rad` 容差；
@@ -471,14 +468,14 @@ rm_teleop_bridge
 
 ### 8.3 `canfd_stream`
 
-入口是 [`update_canfd()`](src/rm_teleop_bridge.cpp#L680)，当前名义周期为 5 ms：
+入口是 [`update_canfd()`](src/rm_teleop_bridge.cpp#L896)，当前名义周期为 5 ms：
 
 1. 检查 CANFD 端点数量，比较真实位置和 Ruckig 的上一参考位置；
 2. 最大关节误差超过 `0.20 rad` 时跳闸；
-3. 新目标到来时用 Ruckig 求解候选轨迹，检查位置极值和采样点自碰撞；
-4. 再检查软件限位和该单点自碰撞；
-5. 发布调试关节指令；
-6. 发布 `rm_ros_interfaces/msg/Jointpos`。
+3. 选取最新主臂目标或 ABG 预测目标。启用任意方向限力时，先修正候选目标；
+4. 用 Ruckig 求解变化后的关节目标，预检轨迹并检查本周期参考点；
+5. 检查限力后的参考是否仍在加压，复查数据新鲜度与 CANFD 端点；
+6. 发布调试关节指令和 `rm_ros_interfaces/msg/Jointpos`。
 
 这里的跟踪误差不是：
 
@@ -493,6 +490,52 @@ abs(measured_position - 当前周期内部限速参考)
 ```
 
 所以允许 RViz 最终目标离当前姿态较远，但从臂必须跟得上逐周期缓慢推进的参考。
+
+### 8.4 任意方向接触限力走读
+
+```mermaid
+flowchart TD
+    Raw["原始六维力"] --> W["read_wrench：重力补偿、扣偏、滤波"]
+    W --> F["on_contact_wrench：基座系反力和合力"]
+    S["力控节点标定状态"] --> Check["safety_ready：测力与标定就绪"]
+    F --> Check
+    F --> Shape["limit_contact_goal：TCP 投影与局部逆解"]
+    Q["主臂目标或 ABG 候选"] --> Shape
+    Check -->|"通过"| Shape
+    Check -->|"失效或超限"| Stop["trip：撤销使能并请求停止"]
+    Shape --> R["OnlineTrajectory::step：本周期参考"]
+    R --> Gate["复查加压方向和发送条件"]
+    Gate -->|"通过"| Out["publish_canfd_command"]
+    Gate -->|"失败"| Stop
+```
+
+**1. `read_wrench()` 处理测力帧。** 原始输入是六个分量 `[Fx, Fy, Fz, Mx, My, Mz]`。力控节点用 TF 将标定文件中的基座重力向量转到传感器系，计算负载重力 `m·g` 和重力矩 `c×(m·g)`。控制器扣零偏并进行 `15 Hz` 低通滤波。RM65 这条路径使用 `sensor_frame=control_frame=Link6`，每帧有效结果以 `WrenchStamped` 发布。无消息头的 `Sixforce` 输入使用本机接收时刻。 [测力回调](../../rm_contact_force_control/rm_contact_force_control/node.py#L194) · [扣偏与滤波](../../rm_contact_force_control/rm_contact_force_control/core.py#L68)
+
+**2. 两个回调更新测力和标定状态。** [`initialize_contact_force_limit()`](src/rm_teleop_bridge.cpp#L423) 在 CANFD 限力启用后订阅 `/rm_contact_force/filtered_wrench` 和 `/rm_contact_force/status`。
+
+- [`on_contact_status()`](src/rm_teleop_bridge.cpp#L461) 检查诊断项来自 `Link6` 的正常力控节点，已报告 `payload_identified=True`，且当前未采集标定姿态。
+- [`on_contact_wrench()`](src/rm_teleop_bridge.cpp#L487) 检查 `frame_id`、有限值、同一时钟上的时间戳和关节反馈。重复或倒序测力帧无法推进已接受时间戳。用最近有效的从臂关节实测位置做正运动学，将三轴反力旋转到 `base_link`，保存 `contact_force_base_` 和力矩模长。
+- 同一回调使用 `‖contact_force_base_‖` 计时。按当前 YAML，合力连续达到 `5 N` 满 `100 ms` 报告接触，`1 N` 或以下持续 `40 ms` 报告释放。`contact_confirmed_` 用于记录状态，限力和停止判断直接使用最新有效受力值。
+
+测力回调更新缓存，运动定时器按自身周期使用最新缓存。输入和控制周期没有逐帧配对。标定或测力状态超过 `100 ms`、反馈失效、合力或合力矩达到停止门限时，`safety_ready()` 会阻止解锁或让运行中的桥进入 `trip()`。
+
+**3. `limit_contact_goal()` 改这一拍的 TCP 目标。** [`update_canfd()`](src/rm_teleop_bridge.cpp#L896) 取 `q_ref[6]`（上一拍 Ruckig 参考）和 `q_goal[6]`（主臂目标或 ABG 候选）。检测反力方向使用实测关节位置，计算局部目标位移则以 `q_ref` 为起点，两个位置数组来自不同来源。
+
+1. 合力首次达到预警值前，直接将 `q_goal` 交给 Ruckig。进入预警区后，沿关节目标方向按比例缩短，限制局部候选的最大单轴差为 `0.015 rad`。合力短暂低于预警值时仍沿用最近的限力方向和预警处的限幅，直到满足释放条件。
+2. [`contact_tcp_pose()`](src/contact_force_limit.cpp#L26) 先求 `Link6` 位姿，再应用 `canfd_contact_tcp_offset_m`。由局部目标和参考 TCP 的位置求出位移 `d[3]`，把反力归一化为卸载方向 `u[3]`。
+3. [`limit_contact_displacement()`](src/contact_force_limit.cpp#L13) 算标量 `a = d·u`。`a < 0` 表示加压，`a > 0` 表示卸载。加压分量先按 `2 mm/s × 周期` 限幅，再乘随合力增大而减小到零的系数 `clamp((limit_n − force_n)/(limit_n − warning_n), 0, 1)`。最后以 `d + (a_new − a)·u` 替换原位移，保留垂直于 `u` 的分量。
+4. 保留局部目标姿态。以当前关节候选为初值，阻尼最小二乘用 TCP 的 `6×6` 雅可比迭代消除位置和旋转误差，返回修正后的关节目标，或返回 `nullopt` 交给桥处理。位移公式中的步长是候选值，实际指令还经过 Ruckig。 [局部逆解](src/contact_force_limit.cpp#L43)
+
+以下是限力函数的离线算例。假定 `u = +Y`，局部目标位移是 `[+0.4, −0.3, 0] mm`，预警值 `10 N`、调节上限 `14 N`，控制周期 `5 ms`。这些力值用于演示算法。
+
+| 合力 | 修改后的 Y 位移 | X 位移 |
+| ---: | ---: | ---: |
+| `12 N` | `−0.005 mm`，保留少量加压 | `+0.4 mm` |
+| `14 N` | 桥切换到固定卸载目标，沿 `+Y` 退让 `1 mm` | 目标保持触发时的 X |
+
+**4. 触发退让后连续执行同一个目标。** `prepare_contact_retreat()` 沿锁定反力方向求出相距 `1 mm` 的关节目标，保留触发时的 TCP 姿态。Ruckig 保留上一拍的速度和加速度。桥检查换向前的时间和压入位移，换向后检查参考是否重新压入。到达目标后等待释放确认及主臂撤出压入侧。复查通过后才发布下一拍 CANFD 参考。 [桥接器](src/rm_teleop_bridge.cpp) · [Ruckig 单步](../../rm_ruckig_otg/src/online_trajectory.cpp#L138)
+
+**当前 YAML 行为。** `canfd_contact_force_limit_enabled=true`，在 `canfd_stream` 模式启用，控制点取 `Link6` 原点。使用工具尖端时可配置实测偏移，见 [CANFD 配置说明](README_CANFD_CN.md#14-任意方向接触限力)。上述流程读取测力节点的滤波六维力和标定状态，接触确认与限力均由桥处理。实机峰值和停止响应需按实际工具和接触工况验证。
 
 ## 9. `teleop_core` 数学与数据处理
 
@@ -609,7 +652,8 @@ Action 模式检查轨迹的每个离散采样点；CANFD 模式预检候选轨�
 | `canfd_follow` | true | 写入 `Jointpos.follow=true` |
 | 关节使能检查 | true | 必须收到并保持全使能状态 |
 | 错误状态检查 | true | 必须收到关节和控制器无错误状态 |
-| 六维力保护 | false | 当前不会因六维力阈值跳闸 |
+| 原始六维力保护 `enable_force_guard` | false | 默认关闭 `on_force()` 的原始合力与合力矩跳闸 |
+| CANFD 任意方向限力 `canfd_contact_force_limit_enabled` | true | 在 `canfd_stream` 模式启用，以 `Link6` 原点做位移投影 |
 
 六轴软件参考上限一致，速度 `0.60 rad/s`，加速度 `2.0 rad/s²`，
 CANFD 的 Ruckig jerk 上限 `15.0 rad/s³`。
@@ -657,7 +701,7 @@ set_hardware_enabled(true)
 ### 12.4 运行
 
 - Action：生成完整轨迹 → 全轨迹自碰撞检查 → 串行发送 → 等待反馈到位；
-- CANFD：跟踪检查 → Ruckig 在线重规划与逐周期采样 → 限位/自碰撞 → 发布一个位置点。
+- CANFD：跟踪检查 → 选择主臂或 ABG 目标 → 可选接触限力 → Ruckig 单步 → 复核并发布一个位置点。
 
 ### 12.5 停止
 
@@ -682,6 +726,8 @@ set_hardware_enabled(false)
 4. 旧版单步限速器的第一步满足速度和加速度限制；
 5. 拒绝越界轨迹目标。
 
+[`test/test_contact_force_limit.cpp`](test/test_contact_force_limit.cpp) 检查轴向、侧向、斜向的位移投影和操作者主动退让。隔离 ROS 测试另验证了侧向退让、超限停止与测力超时停止。
+
 `rm_ruckig_otg` 还单独测试了运动中变向、速度/加速度/jerk 上限、到位和预检拒绝。
 这些是纯算法测试，不覆盖：
 
@@ -694,13 +740,13 @@ set_hardware_enabled(false)
 
 ## 14. 代码审阅时应记住的限制
 
-1. 当前是同构六关节位置主从，不是末端位姿主从，也没有比例缩放或坐标映射。
+1. 主从接口始终传六关节位置。任意方向限力在桥内部对局部 TCP 目标做笛卡尔映射。
 2. 主臂 `velocity` 字段不参与桥接控制，真实反馈估计速度目前也未用于安全判据。
 3. `master_velocity_limit` 只限制上报的速度字段，不限制鼠标导致的位置变化。
 4. Action 和 CANFD 分别由三次轨迹生成器和 Ruckig 约束运动。
 5. CANFD 桥在使能和运行时检查端点数量，端点身份仍通过 ROS 图确认。
-6. 关节使能、错误和六维力状态没有单独的新鲜度超时。
-7. 六维力保护默认关闭，启用前需要确认零偏、噪声、坐标系和合理阈值。
+6. 关节使能、错误反馈与原始六维力超限回调按到达的消息更新。任意方向限力检查滤波力及诊断消息的时效。
+7. 原始力超限保护与任意方向限力分别配置，默认均关闭。
 8. 碰撞检查只包含 URDF/SRDF 自碰撞，不包含环境。
 9. `move_stop_cmd` 是软件停止请求，物理急停才是最终保护。
 10. `rclcpp::spin(node)` 使用单线程 executor，当前回调串行执行；若以后改为多线程 executor，
@@ -711,7 +757,7 @@ set_hardware_enabled(false)
 按优先级建议：
 
 1. 保持硬件锁关闭，增加 ROS 集成测试，验证超时、错误和服务状态转移；
-2. 为使能、错误和六维力消息增加独立时间戳与 stale timeout；
+2. 为使能、错误和原始六维力超限回调增加独立时间戳与超时检查；
 3. 增加 CANFD 端点数变化和反馈超时的持续集成测试；
 4. 将主臂鼠标输入也做位置变化率限制，避免目标瞬时跳远；
 5. 增加桌面、基座、工具和周边设备的 PlanningScene 环境模型；

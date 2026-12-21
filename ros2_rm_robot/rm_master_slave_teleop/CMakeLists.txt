@@ -7,6 +7,8 @@ endif()
 
 find_package(ament_cmake REQUIRED)
 find_package(control_msgs REQUIRED)
+find_package(diagnostic_msgs REQUIRED)
+find_package(geometry_msgs REQUIRED)
 find_package(interactive_markers REQUIRED)
 find_package(moveit_core REQUIRED)
 find_package(rclcpp REQUIRED)
@@ -28,11 +30,11 @@ target_include_directories(teleop_core PUBLIC
   $<INSTALL_INTERFACE:include>)
 ament_target_dependencies(teleop_core sensor_msgs trajectory_msgs)
 
-add_executable(rm_teleop_bridge src/rm_teleop_bridge.cpp)
+add_executable(rm_teleop_bridge src/rm_teleop_bridge.cpp src/contact_force_limit.cpp)
 target_compile_features(rm_teleop_bridge PUBLIC cxx_std_17)
 target_link_libraries(rm_teleop_bridge teleop_core rm_ruckig_otg::rm_ruckig_otg)
 ament_target_dependencies(rm_teleop_bridge
-  control_msgs moveit_core rclcpp rclcpp_action rm_ros_interfaces sensor_msgs
+  control_msgs diagnostic_msgs geometry_msgs moveit_core rclcpp rclcpp_action rm_ros_interfaces sensor_msgs
   srdfdom std_msgs std_srvs trajectory_msgs urdf)
 
 add_executable(rm_rviz_joint_master src/rm_rviz_joint_master.cpp)
@@ -54,12 +56,16 @@ install(DIRECTORY config launch rviz DESTINATION share/${PROJECT_NAME})
 install(PROGRAMS scripts/record_tracking.py scripts/plot_tracking.py scripts/run_validation_trajectory.py
   scripts/report_canfd_timing.py
   scripts/report_udp_speed.py
+  scripts/plot_contact_force_bag.py
   DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_teleop_core test/test_teleop_core.cpp)
   target_link_libraries(test_teleop_core teleop_core)
+  ament_add_gtest(test_contact_force_limit test/test_contact_force_limit.cpp src/contact_force_limit.cpp)
+  target_link_libraries(test_contact_force_limit teleop_core)
+  ament_target_dependencies(test_contact_force_limit moveit_core)
 endif()
 
 ament_export_include_directories(include)

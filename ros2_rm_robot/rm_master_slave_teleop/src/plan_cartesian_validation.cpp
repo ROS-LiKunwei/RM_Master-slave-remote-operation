@@ -1,10 +1,10 @@
 // Offline Cartesian validation planner for the RM65 teleoperation setup.
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <vector>

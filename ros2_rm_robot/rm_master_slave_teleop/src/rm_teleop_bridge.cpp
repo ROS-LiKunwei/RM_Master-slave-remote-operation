@@ -7,25 +7,26 @@
 // 同时满足 launch 许可 allow_hardware_output=true、运行时服务使能和全部安全条件。
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <functional>
 #include <memory>
-#include <sstream>
+#include <optional>
 #include <stdexcept>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "control_msgs/action/follow_joint_trajectory.hpp"
+#include "diagnostic_msgs/msg/diagnostic_array.hpp"
+#include "geometry_msgs/msg/wrench_stamped.hpp"
 #include "moveit/collision_detection/collision_common.h"
 #include "moveit/planning_scene/planning_scene.h"
 #include "moveit/robot_model/robot_model.h"
 #include "moveit/robot_state/robot_state.h"
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
+#include "rm_master_slave_teleop/contact_force_limit.hpp"
 #include "rm_master_slave_teleop/teleop_core.hpp"
 #include "rm_ros_interfaces/msg/canfd_publish_timing.hpp"
 #include "rm_ros_interfaces/msg/jointenflag.hpp"
@@ -110,7 +111,6 @@ public:
     trajectory_sample_period_s_ = declare_parameter<double>("trajectory_sample_period", 0.02);
     minimum_trajectory_duration_s_ =
       declare_parameter<double>("minimum_trajectory_duration", 0.50);
-    velocity_filter_alpha_ = declare_parameter<double>("velocity_filter_alpha", 0.20);
     canfd_follow_ = declare_parameter<bool>("canfd_follow", false);
     const auto canfd_max_jerk = array_parameter(
       "canfd_max_jerk", {2.0, 2.0, 2.0, 2.5, 2.5, 3.0});
@@ -128,14 +128,14 @@ public:
     max_torque_nm_ = declare_parameter<double>("max_torque", 5.0);
     if (control_rate_hz_ <= 0.0 || feedback_timeout_s_ <= 0.0 || target_timeout_s_ <= 0.0 ||
       joint_limit_margin_ < 0.0 || max_tracking_error_ <= 0.0 || goal_tolerance_ <= 0.0 ||
-      trajectory_sample_period_s_ <= 0.0 || minimum_trajectory_duration_s_ <= 0.0 ||
-      velocity_filter_alpha_ <= 0.0 || velocity_filter_alpha_ > 1.0)
+      trajectory_sample_period_s_ <= 0.0 || minimum_trajectory_duration_s_ <= 0.0)
     {
       throw std::runtime_error("invalid teleoperation safety parameter");
     }
 
     // 先建立自碰撞模型。CANFD 的六轴数组须与 MoveIt 规划组顺序一致。
     initialize_collision_model();
+    initialize_contact_force_limit();
     if (output_mode_ == "canfd_stream") {
       const auto & model_joint_names = joint_model_group_->getVariableNames();
       if (!std::equal(joint_names_.begin(), joint_names_.end(), model_joint_names.begin())) {
@@ -313,7 +313,7 @@ private:
     return true;
   }
 
-  // 真实从臂反馈回调：解码六轴位置，并通过一阶低通滤波估算反馈速度。
+  // 真实从臂反馈回调：解码六轴位置，记录最新有效反馈的接收时间。
   void on_feedback(const sensor_msgs::msg::JointState::SharedPtr message)
   {
     JointVector position{};
@@ -321,19 +321,8 @@ private:
       RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000, "Rejected malformed joint feedback");
       return;
     }
-    const auto stamp = now();
-    if (have_feedback_) {
-      const double dt = (stamp - last_feedback_time_).seconds();
-      if (dt > 1e-4 && dt < 0.5) {
-        for (std::size_t i = 0; i < kJointCount; ++i) {
-          const double raw = (position[i] - measured_position_[i]) / dt;
-          measured_velocity_[i] = velocity_filter_alpha_ * raw +
-            (1.0 - velocity_filter_alpha_) * measured_velocity_[i];
-        }
-      }
-    }
     measured_position_ = position;
-    last_feedback_time_ = stamp;
+    last_feedback_time_ = now();
     have_feedback_ = true;
   }
 
@@ -431,6 +420,155 @@ private:
     }
   }
 
+  void initialize_contact_force_limit()
+  {
+    if (!declare_parameter<bool>("canfd_contact_force_limit_enabled", false) || output_mode_ != "canfd_stream") {
+      return;
+    }
+    contact_warning_n_ = declare_parameter<double>("canfd_contact_warning_n", 0.0);
+    contact_limit_n_ = declare_parameter<double>("canfd_contact_limit_n", 0.0);
+    contact_stop_n_ = declare_parameter<double>("canfd_contact_stop_n", 0.0);
+    contact_stop_torque_nm_ = declare_parameter<double>("canfd_contact_stop_torque_nm", 0.0);
+    contact_enter_n_ = declare_parameter<double>("canfd_contact_enter_n", 10.0);
+    contact_exit_n_ = declare_parameter<double>("canfd_contact_exit_n", 1.0);
+    contact_braking_distance_m_ = declare_parameter<double>("canfd_contact_braking_distance_m", 0.0);
+    contact_braking_time_s_ = declare_parameter<double>("canfd_contact_braking_time_s", 0.0);
+    const auto offset = declare_parameter<std::vector<double>>(
+      "canfd_contact_tcp_offset_m", std::vector<double>{});
+    contact_tip_ = robot_model_->getLinkModel("Link6");
+    if (!contact_tip_ ||
+      robot_model_->getModelFrame() != "base_link" || offset.size() != 3 ||
+      !std::isfinite(contact_braking_distance_m_) || contact_braking_distance_m_ < 0.0 ||
+      !std::isfinite(contact_braking_time_s_) || contact_braking_time_s_ < 0.0 ||
+      ((contact_braking_distance_m_ == 0.0) != (contact_braking_time_s_ == 0.0)) ||
+      !std::all_of(offset.begin(), offset.end(), [](double x) {return std::isfinite(x);}) ||
+      !(0.0 < contact_exit_n_ && contact_exit_n_ < contact_enter_n_ &&
+      contact_enter_n_ <= contact_warning_n_ && contact_warning_n_ < contact_limit_n_ &&
+      contact_limit_n_ < contact_stop_n_ && contact_stop_n_ <= 200.0 &&
+      0.0 < contact_stop_torque_nm_ && contact_stop_torque_nm_ <= 7.0))
+    {
+      throw std::runtime_error("invalid CANFD contact limits, model frame or Link6 TCP offset");
+    }
+    contact_tcp_offset_ = Eigen::Vector3d(offset[0], offset[1], offset[2]);
+    contact_wrench_subscription_ = create_subscription<geometry_msgs::msg::WrenchStamped>(
+      "/rm_contact_force/filtered_wrench", rclcpp::SensorDataQoS(),
+      std::bind(&TeleopBridge::on_contact_wrench, this, std::placeholders::_1));
+    contact_status_subscription_ = create_subscription<diagnostic_msgs::msg::DiagnosticArray>(
+      "/rm_contact_force/status", rclcpp::SensorDataQoS(),
+      std::bind(&TeleopBridge::on_contact_status, this, std::placeholders::_1));
+  }
+
+  void on_contact_status(const diagnostic_msgs::msg::DiagnosticArray::SharedPtr message)
+  {
+    // 每次收到新消息先撤销就绪状态。数组为空或缺少匹配项时，保持 false。
+    contact_payload_ready_ = false;
+    // 保存诊断消息的发布时间，供 safety_ready() 检查状态是否过期。
+    contact_status_stamp_ = rclcpp::Time(message->header.stamp, get_clock()->get_clock_type());
+    for (const auto & status : message->status) {
+      // 诊断数组可能包含多个条目，只读取力控节点报告的当前末端连杆状态。
+      if (status.name != "RM contact force controller" || status.hardware_id != contact_tip_->getName()) {
+        continue;
+      }
+      // 诊断键值对使用字符串。找不到 payload_identified=True 时，迭代器等于 end()。
+      const auto identified = std::find_if(status.values.begin(), status.values.end(), [](const auto & value) {
+          return value.key == "payload_identified" && value.value == "True";
+        });
+      // 训练和验证采样的状态文本都以 "collecting " 开头。rfind(..., 0) 只检查开头。
+      const bool collecting = std::any_of(status.values.begin(), status.values.end(), [](const auto & value) {
+          return value.key == "payload_status" && value.value.rfind("collecting ", 0) == 0;
+        });
+      // 诊断为 OK、已应用负载标定、当前未采样，三个条件都满足才置为就绪。
+      // 测力本身是否有效、新鲜，仍由 safety_ready() 另行检查。
+      contact_payload_ready_ = status.level == status.OK && identified != status.values.end() && !collecting;
+      return;
+    }
+  }
+
+  void on_contact_wrench(const geometry_msgs::msg::WrenchStamped::SharedPtr message)
+  {
+    // 输入是力控节点已补偿、扣偏和滤波后的六维力。当前配置下，力和力矩均以 Link6 表达。
+    // 给消息时间戳指定桥所用的时钟类型，便于与 now() 和上一帧时间比较。
+    const rclcpp::Time stamp(message->header.stamp, get_clock()->get_clock_type());
+    const Eigen::Vector3d force(message->wrench.force.x, message->wrench.force.y, message->wrench.force.z);
+    const Eigen::Vector3d torque(
+      message->wrench.torque.x, message->wrench.torque.y, message->wrench.torque.z);
+    // 先检查坐标系、数值和测力时效，再确认从臂反馈可用于计算姿态。
+    // 任一项失败就标记测力无效，后续控制周期会通过 safety_ready() 处理。
+    if (message->header.frame_id != contact_tip_->getName() || !force.allFinite() ||
+      !torque.allFinite() || !contact_fresh(stamp) || !feedback_fresh())
+    {
+      contact_wrench_valid_ = false;
+      return;
+    }
+    if (stamp <= contact_wrench_stamp_) {
+      // 重复或乱序帧无法刷新反馈时间，也无法推进接触确认计时。
+      return;
+    }
+    // 覆盖缓存前先看上一帧是否有效且仍在时效内。首帧、无效帧之后或超时恢复时重新计时。
+    const bool continuous = contact_wrench_valid_ && contact_fresh(contact_wrench_stamp_);
+    contact_wrench_stamp_ = stamp;
+    contact_wrench_valid_ = true;
+    // 用从臂实测姿态把反力方向旋转到固定基座系。TCP 偏移只影响运动映射。
+    const auto pose = contact_tcp_pose(
+      *collision_state_, joint_model_group_, contact_tip_, contact_tcp_offset_, measured_position_);
+    // linear() 取位姿的旋转部分。旋转改变反力的坐标分量，但保留合力大小。
+    contact_force_base_ = pose.linear() * force;
+    // 停止门限只比较 Link6 原点处的力矩模长，无需旋转力矩或换算参考点。
+    contact_torque_norm_ = torque.norm();
+    if (!continuous) {
+      // 反馈中断后重新积累连续样本，避免把断流时间计入接触或释放确认。
+      contact_confirmed_ = false;
+      contact_transition_start_.reset();
+      contact_below_exit_since_.reset();
+    }
+    const double force_n = contact_force_base_.norm();
+    latch_contact_motion(force_n, stamp);
+    // 未确认接触时，合力达到进入门限才开始确认。已有接触时，合力降到退出门限才开始释放。
+    // 确认状态用于观测，限力使用前面已写入缓存的反力向量，不等待确认计时结束。
+    const bool transitioning = contact_confirmed_ ? force_n <= contact_exit_n_ : force_n >= contact_enter_n_;
+    if (!transitioning) {
+      // 条件一旦中断，丢弃本轮起点。下一次满足条件时从头计时。
+      contact_transition_start_.reset();
+      return;
+    }
+    if (!contact_transition_start_) {
+      // 只记第一帧满足条件的时间，后续连续合格帧用它计算已经维持了多久。
+      contact_transition_start_ = stamp;
+    }
+    // 进入接触需要持续 100 ms，释放只需 40 ms。翻转状态后清空计时，为下一次切换做准备。
+    if ((stamp - *contact_transition_start_).seconds() >= (contact_confirmed_ ? 0.04 : 0.10)) {
+      contact_confirmed_ = !contact_confirmed_;
+      contact_transition_start_.reset();
+      RCLCPP_INFO(get_logger(), "CANFD contact %s (%.2f N)", contact_confirmed_ ? "confirmed" : "released", force_n);
+    }
+  }
+
+  void latch_contact_motion(double force_n, const rclcpp::Time & stamp)
+  {
+    if (!hardware_enabled_) {
+      return;
+    }
+    if (force_n >= contact_warning_n_) {
+      contact_limiting_ = true;
+      contact_limit_direction_ = contact_force_base_ / force_n;
+    }
+    if (force_n >= contact_limit_n_ && !contact_retreat_direction_) {
+      // 记住最先跨过调节上限的方向，下一次控制前合力回落也会触发退让。
+      contact_retreat_direction_ = contact_limit_direction_;
+    }
+    if (force_n > contact_exit_n_) {
+      contact_below_exit_since_.reset();
+    } else if (!contact_below_exit_since_) {
+      contact_below_exit_since_ = stamp;
+    }
+  }
+
+  bool contact_fresh(const rclcpp::Time & stamp) const
+  {
+    const double age = (now() - stamp).seconds();
+    return stamp.nanoseconds() != 0 && age >= 0.0 && age <= 0.10;
+  }
+
   // “新鲜”表示已经收到过数据，并且数据年龄未超过配置的超时阈值。
   bool feedback_fresh() const
   {
@@ -471,6 +609,18 @@ private:
     if (!finite_and_within_limits(measured_position_, limits_)) {
       reason = "measured position is outside configured limits";
       return false;
+    }
+    if (contact_tip_) {
+      if (!contact_payload_ready_ || !contact_wrench_valid_ ||
+        !contact_fresh(contact_status_stamp_) || !contact_fresh(contact_wrench_stamp_))
+      {
+        reason = "validated compensated wrench feedback missing, stale or invalid";
+        return false;
+      }
+      if (contact_force_base_.norm() >= contact_stop_n_ || contact_torque_norm_ >= contact_stop_torque_nm_) {
+        reason = "contact force or torque stop limit exceeded";
+        return false;
+      }
     }
     return true;
   }
@@ -683,6 +833,65 @@ private:
     return true;
   }
 
+  Eigen::Vector3d contact_position(const JointVector & joints)
+  {
+    return contact_tcp_pose(
+      *collision_state_, joint_model_group_, contact_tip_, contact_tcp_offset_, joints).translation();
+  }
+
+  bool prepare_contact_retreat(const JointVector & reference)
+  {
+    const auto & direction = *contact_retreat_direction_;
+    if (!contact_retreat_goal_) {
+      // 每次接触只计算一个 1 mm 卸载终点。目标在卸载期间固定，主臂和 ABG 无法覆盖它。
+      contact_retreat_goal_ = contact_retreat_goal(
+        *collision_state_, joint_model_group_, contact_tip_, contact_tcp_offset_,
+        reference, 0.001 * direction);
+      if (!contact_retreat_goal_) {
+        trip("CANFD contact retreat goal could not be mapped to joint space");
+        return false;
+      }
+      contact_retreat_origin_ = contact_position(reference);
+      contact_retreat_measured_origin_ = contact_position(measured_position_);
+      contact_retreat_start_ = std::chrono::steady_clock::now();
+      RCLCPP_INFO(get_logger(), "CANFD contact retreat started");
+    }
+    if (contact_force_base_.norm() >= contact_limit_n_ && contact_force_base_.dot(direction) <= 0.0) {
+      trip("CANFD contact force direction changed during retreat");
+      return false;
+    }
+    return true;
+  }
+
+  bool check_contact_retreat(const JointVector & reference, const JointVector & next)
+  {
+    const auto & direction = *contact_retreat_direction_;
+    const double before = (contact_position(reference) - contact_retreat_origin_).dot(direction);
+    const double after = (contact_position(next) - contact_retreat_origin_).dot(direction);
+    const double measured =
+      (contact_position(measured_position_) - contact_retreat_measured_origin_).dot(direction);
+    constexpr double tolerance_m = 1e-6;
+    const double elapsed = std::chrono::duration<double>(
+      std::chrono::steady_clock::now() - contact_retreat_start_).count();
+    // Ruckig 先消化上一拍的速度与加速度。参考和实测都要留在制动位移预算内。
+    if (std::min(after, measured) < -contact_braking_distance_m_ - tolerance_m ||
+      (!contact_retreat_reversing_ && contact_braking_time_s_ > 0.0 && elapsed > contact_braking_time_s_) ||
+      (!contact_retreat_reversing_ && contact_braking_time_s_ == 0.0 && after < before - tolerance_m) ||
+      (contact_retreat_reversing_ && after < contact_retreat_furthest_m_ - tolerance_m))
+    {
+      trip("CANFD contact retreat exceeded braking bounds or resumed pushing");
+      return false;
+    }
+    if (!contact_retreat_reversing_ && after > before + tolerance_m) {
+      contact_retreat_reversing_ = true;
+      contact_retreat_furthest_m_ = after;
+    }
+    if (contact_retreat_reversing_) {
+      contact_retreat_furthest_m_ = std::max(contact_retreat_furthest_m_, after);
+    }
+    return true;
+  }
+
   // 目标变化时在线重规划，检查通过后每个 CANFD 周期只发送一个参考点。
   void update_canfd()
   {
@@ -710,20 +919,67 @@ private:
     if (canfd_abg_) {
       candidate = canfd_abg_->goal((now() - last_target_time_).seconds()).value_or(target_position_);
     }
-    auto next = canfd_otg_->step(candidate, position_check, reason);
-    if (!next && candidate != target_position_) {
+    // 限力以 Ruckig 上一拍参考为运动起点。反力方向已在测力回调中用实测姿态计算。
+    const JointVector reference = canfd_otg_->state().position;
+    if (contact_tip_ && !contact_limiting_) {
+      // 刚使能时可能还没收到新测力帧，先使用已有的有效测力。
+      latch_contact_motion(contact_force_base_.norm(), contact_wrench_stamp_);
+    }
+    if (contact_retreat_direction_ && !prepare_contact_retreat(reference)) {
+      return;
+    }
+    if (contact_limiting_ && contact_below_exit_since_ &&
+      (contact_wrench_stamp_ - *contact_below_exit_since_).seconds() >= 0.04)
+    {
+      // 卸载完成且原始主臂目标已退出压入侧，才恢复跟随，避免追赶旧目标造成二次接触。
+      if (!contact_retreat_goal_ ||
+        (max_abs_error(reference, *contact_retreat_goal_) <= 1e-8 &&
+        (contact_position(target_position_) - contact_position(reference)).dot(
+          *contact_retreat_direction_) > 1e-6))
+      {
+        reset_contact_motion();
+        candidate = target_position_;
+        if (canfd_abg_) {
+          canfd_abg_->clear();
+        }
+      }
+    }
+    const auto step = [&](const JointVector & goal) -> std::optional<rm_ruckig_otg::State> {
+        if (contact_retreat_goal_) {
+          return canfd_otg_->step(*contact_retreat_goal_, position_check, reason);
+        }
+        if (!contact_limiting_) {
+          return canfd_otg_->step(goal, position_check, reason);
+        }
+        // 低于预警值后仍限制压入，直到连续确认脱离。低力时沿用最近可靠的反力方向。
+        const double force_n = std::max(contact_force_base_.norm(), contact_warning_n_);
+        const auto limited = limit_contact_goal(
+          *collision_state_, joint_model_group_, contact_tip_, contact_tcp_offset_, reference, goal,
+          force_n * contact_limit_direction_, contact_warning_n_, contact_limit_n_, 1.0 / control_rate_hz_);
+        if (!limited) {
+          reason = "contact force goal could not be mapped to joint space";
+          return std::nullopt;
+        }
+        return canfd_otg_->step(*limited, position_check, reason);
+      };
+    auto next = step(candidate);
+    if (!next && !contact_retreat_goal_ && candidate != target_position_) {
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 1000, "ABG prediction rejected: %s; using raw target",
         reason.c_str());
       canfd_abg_->clear();
       last_block_reason_.clear();
-      next = canfd_otg_->step(target_position_, position_check, reason);
+      // ABG 回退只替换主臂候选，原始目标也经过同一个限力入口。
+      next = step(target_position_);
     }
     if (!next) {
       if (!last_block_reason_.empty()) {
         reason += ": " + last_block_reason_;
       }
       trip(reason);
+      return;
+    }
+    if (contact_retreat_goal_ && !check_contact_retreat(reference, next->position)) {
       return;
     }
     // 预检可能耗时。发送前重新确认接收超时和 CANFD 端点状态。
@@ -809,6 +1065,7 @@ private:
   // 清理 OTG 和 Action 状态。调用方要求停止且不是 dry_run 时才发布 stop 请求。
   void cancel_and_stop(bool request_hardware_stop)
   {
+    reset_contact_motion();
     if (canfd_otg_) {
       canfd_otg_->clear();
     }
@@ -824,6 +1081,16 @@ private:
     if (request_hardware_stop && output_mode_ != "dry_run") {
       stop_publisher_->publish(std_msgs::msg::Empty{});
     }
+  }
+
+  void reset_contact_motion()
+  {
+    contact_limiting_ = false;
+    contact_below_exit_since_.reset();
+    contact_retreat_direction_.reset();
+    contact_retreat_goal_.reset();
+    contact_retreat_reversing_ = false;
+    contact_retreat_furthest_m_ = 0.0;
   }
 
   // 状态和硬件使能话题都使用 transient_local QoS，保存最近一次发布值。
@@ -865,13 +1132,11 @@ private:
   double goal_settle_timeout_s_{3.0};
   double trajectory_sample_period_s_{0.02};
   double minimum_trajectory_duration_s_{0.5};
-  double velocity_filter_alpha_{0.2};
   double max_force_n_{25.0};
   double max_torque_nm_{5.0};
 
   // ---------------------- 反馈、目标与状态机状态 -------------------
   JointVector measured_position_{};
-  JointVector measured_velocity_{};
   JointVector target_position_{};
   JointVector last_goal_position_{};
   std::unique_ptr<rm_ruckig_otg::OnlineTrajectory> canfd_otg_;
@@ -893,6 +1158,29 @@ private:
   rclcpp::Time last_target_time_{0, 0, RCL_ROS_TIME};
   rclcpp::Time action_result_time_{0, 0, RCL_ROS_TIME};
   std::string last_block_reason_;
+
+  const moveit::core::LinkModel * contact_tip_{nullptr};
+  Eigen::Vector3d contact_tcp_offset_{Eigen::Vector3d::Zero()};
+  Eigen::Vector3d contact_force_base_{Eigen::Vector3d::Zero()};
+  double contact_warning_n_{0.0}, contact_limit_n_{0.0}, contact_stop_n_{0.0};
+  double contact_stop_torque_nm_{0.0}, contact_torque_norm_{0.0};
+  double contact_enter_n_{0.0}, contact_exit_n_{0.0};
+  bool contact_payload_ready_{false}, contact_wrench_valid_{false}, contact_confirmed_{false};
+  rclcpp::Time contact_wrench_stamp_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time contact_status_stamp_{0, 0, RCL_ROS_TIME};
+  std::optional<rclcpp::Time> contact_transition_start_;
+  bool contact_limiting_{false}, contact_retreat_reversing_{false};
+  double contact_braking_distance_m_{0.0}, contact_braking_time_s_{0.0};
+  double contact_retreat_furthest_m_{0.0};
+  Eigen::Vector3d contact_limit_direction_{Eigen::Vector3d::Zero()};
+  Eigen::Vector3d contact_retreat_origin_{Eigen::Vector3d::Zero()};
+  Eigen::Vector3d contact_retreat_measured_origin_{Eigen::Vector3d::Zero()};
+  std::optional<Eigen::Vector3d> contact_retreat_direction_;
+  std::optional<JointVector> contact_retreat_goal_;
+  std::optional<rclcpp::Time> contact_below_exit_since_;
+  std::chrono::steady_clock::time_point contact_retreat_start_;
+  rclcpp::Subscription<geometry_msgs::msg::WrenchStamped>::SharedPtr contact_wrench_subscription_;
+  rclcpp::Subscription<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr contact_status_subscription_;
 
   // -------------------------- MoveIt 模型 -------------------------
   moveit::core::RobotModelPtr robot_model_;

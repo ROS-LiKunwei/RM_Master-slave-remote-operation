@@ -15,6 +15,18 @@ rm_teleop_bridge:
     canfd_abg_horizon_s: 0.04
     canfd_abg_max_offset_rad: 0.015
     canfd_abg_max_age_s: 0.06
+    # CANFD 返程试验使用任意方向限力，控制点设在 Link6 原点。
+    canfd_contact_force_limit_enabled: true
+    canfd_contact_warning_n: 8.0
+    canfd_contact_limit_n: 15.0
+    canfd_contact_stop_n: 30.0
+    canfd_contact_stop_torque_nm: 7.0
+    canfd_contact_enter_n: 5.0
+    canfd_contact_exit_n: 1.0
+    # 默认不放宽压入制动。非零时间和位移预算须一起设置。
+    canfd_contact_braking_distance_m: 0.0
+    canfd_contact_braking_time_s: 0.0
+    canfd_contact_tcp_offset_m: [0.0, 0.0, 0.0]
     output_mode: dry_run
     allow_hardware_output: false
     feedback_topic: /joint_states
@@ -31,7 +43,6 @@ rm_teleop_bridge:
     goal_settle_timeout: 3.0
     trajectory_sample_period: 0.02
     minimum_trajectory_duration: 0.50
-    velocity_filter_alpha: 0.20
     canfd_follow: true
     require_enable_feedback: true
     require_error_feedback: true
