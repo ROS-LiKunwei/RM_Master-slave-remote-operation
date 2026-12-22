@@ -39,7 +39,8 @@ Eigen::Isometry3d contact_tcp_pose(
 static std::optional<JointVector> solve_contact_pose(
   moveit::core::RobotState & state, const moveit::core::JointModelGroup * group,
   const moveit::core::LinkModel * tip, const Eigen::Vector3d & tcp_offset,
-  const JointVector & reference, JointVector joints, const Eigen::Isometry3d & goal)
+  const JointVector & reference, JointVector joints, const Eigen::Isometry3d & goal,
+  double max_joint_displacement)
 {
   using Vector6 = Eigen::Matrix<double, 6, 1>;
   using Matrix6 = Eigen::Matrix<double, 6, 6>;
@@ -69,8 +70,8 @@ static std::optional<JointVector> solve_contact_pose(
     for (std::size_t i = 0; i < joints.size(); ++i) {
       joints[i] += correction[i];
     }
-    if (max_abs_error(joints, reference) > 2.0 * max_local_joint_step) {
-      // 任何关节相对上一拍参考偏离超过 0.030 rad，就放弃本次局部逆解。
+    if (max_abs_error(joints, reference) > max_joint_displacement) {
+      // 超出相对上一拍参考的位置预算时放弃本次局部逆解。
       break;
     }
   }
@@ -82,7 +83,8 @@ std::optional<JointVector> limit_contact_goal(
   moveit::core::RobotState & state, const moveit::core::JointModelGroup * group,
   const moveit::core::LinkModel * tip, const Eigen::Vector3d & tcp_offset,
   const JointVector & reference, const JointVector & target, const Eigen::Vector3d & force,
-  double warning_n, double limit_n, double step_s)
+  double warning_n, double limit_n, double step_s,
+  const Eigen::Vector3d * travel_direction, double approach_remaining_m)
 {
   const double force_n = force.norm();
   const double ratio = max_local_joint_step /
@@ -96,17 +98,32 @@ std::optional<JointVector> limit_contact_goal(
   Eigen::Isometry3d goal = contact_tcp_pose(state, group, tip, tcp_offset, joints);
   goal.translation() = origin + limit_contact_displacement(
     goal.translation() - origin, force / force_n, force_n, warning_n, limit_n, 0.002 * step_s);
-  return solve_contact_pose(state, group, tip, tcp_offset, reference, joints, goal);
+  if (travel_direction) {
+    const double approach = (goal.translation() - origin).dot(*travel_direction);
+    goal.translation() += std::max(0.0, -approach_remaining_m - approach) * *travel_direction;
+  }
+  return solve_contact_pose(state, group, tip, tcp_offset, reference, joints, goal,
+    2.0 * max_local_joint_step);
+}
+
+bool contact_retreat_exceeds_braking_distance(
+  double reference_displacement_m, double measured_displacement_m, double braking_distance_m,
+  double measured_tolerance_m)
+{
+  return reference_displacement_m < -braking_distance_m - contact_retreat_numeric_tolerance_m ||
+         measured_displacement_m < -braking_distance_m - measured_tolerance_m;
 }
 
 std::optional<JointVector> contact_retreat_goal(
   moveit::core::RobotState & state, const moveit::core::JointModelGroup * group,
   const moveit::core::LinkModel * tip, const Eigen::Vector3d & tcp_offset,
-  const JointVector & reference, const Eigen::Vector3d & displacement)
+  const JointVector & reference, const Eigen::Vector3d & displacement,
+  double max_joint_displacement)
 {
   Eigen::Isometry3d goal = contact_tcp_pose(state, group, tip, tcp_offset, reference);
   goal.translation() += displacement;
-  return solve_contact_pose(state, group, tip, tcp_offset, reference, reference, goal);
+  return solve_contact_pose(state, group, tip, tcp_offset, reference, reference, goal,
+    max_joint_displacement);
 }
 
 }  // namespace rm_master_slave_teleop

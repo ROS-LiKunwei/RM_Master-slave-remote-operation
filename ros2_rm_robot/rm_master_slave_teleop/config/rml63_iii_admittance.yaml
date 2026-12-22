@@ -1,0 +1,13 @@
+rm_teleop_bridge:
+  ros__parameters:
+    canfd_contact_admittance_enabled: true
+    canfd_contact_admittance_mass_kg: 2.0
+    canfd_contact_admittance_damping_n_s_m: 250.0
+    canfd_contact_admittance_stiffness_n_m: 200.0
+    canfd_contact_admittance_max_velocity_m_s: 0.015
+    canfd_contact_admittance_max_acceleration_m_s2: 0.08
+    canfd_contact_admittance_max_travel_m: 0.2
+    canfd_contact_admittance_max_approach_m: 0.01
+    canfd_contact_retreat_measured_tolerance_m: 0.000010
+    canfd_contact_braking_distance_m: 0.00020
+    canfd_contact_braking_time_s: 0.20

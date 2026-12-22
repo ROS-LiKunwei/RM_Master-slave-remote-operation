@@ -1,0 +1,14 @@
+rm_driver:
+  ros__parameters:
+    arm_ip: "192.168.0.18"
+    tcp_port: 8080
+    arm_type: "RML_63"
+    arm_dof: 6
+    arm_joints: [joint1, joint2, joint3, joint4, joint5, joint6]
+    udp_ip: "192.168.0.99"
+    udp_port: 8089
+    udp_cycle: 5
+    udp_force_coordinate: 2  # Publish external wrench in the active tool frame (Arm_Tip / link6).
+    udp_joint_speed_state: true
+    trajectory_mode: 0
+    radio: 0

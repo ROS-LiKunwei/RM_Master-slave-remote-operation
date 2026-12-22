@@ -1,0 +1,7 @@
+rm_teleop_bridge:
+  ros__parameters:
+    # Vendor RML63 III URDF limits. The shared profile adds the 0.03 rad margin.
+    lower_limits: [-3.106, -3.106, -3.106, -3.106, -3.106, -6.28]
+    upper_limits: [3.106, 3.106, 2.5307, 3.106, 3.106, 6.28]
+    # At the bench posture, a 1 mm vertical retreat at fixed attitude needs about 0.033 rad.
+    canfd_contact_retreat_joint_limit_rad: 0.04

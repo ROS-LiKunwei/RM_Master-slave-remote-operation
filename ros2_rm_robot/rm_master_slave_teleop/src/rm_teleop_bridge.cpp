@@ -27,6 +27,7 @@
 #include "rclcpp/rclcpp.hpp"
 #include "rclcpp_action/rclcpp_action.hpp"
 #include "rm_master_slave_teleop/contact_force_limit.hpp"
+#include "rm_contact_admittance/controller.hpp"
 #include "rm_master_slave_teleop/teleop_core.hpp"
 #include "rm_ros_interfaces/msg/canfd_publish_timing.hpp"
 #include "rm_ros_interfaces/msg/jointenflag.hpp"
@@ -139,7 +140,7 @@ public:
     if (output_mode_ == "canfd_stream") {
       const auto & model_joint_names = joint_model_group_->getVariableNames();
       if (!std::equal(joint_names_.begin(), joint_names_.end(), model_joint_names.begin())) {
-        throw std::runtime_error("CANFD joint_names must match the RM65 collision model order");
+        throw std::runtime_error("CANFD joint_names must match the collision model order");
       }
       rm_ruckig_otg::Config config{
         limits_.lower, limits_.upper, limits_.max_velocity, limits_.max_acceleration,
@@ -260,7 +261,7 @@ private:
     const auto urdf_model = urdf::parseURDF(description);
     auto srdf_model = std::make_shared<srdf::Model>();
     if (!urdf_model || !srdf_model->initString(*urdf_model, semantic)) {
-      throw std::runtime_error("failed to parse RM65 URDF/SRDF");
+      throw std::runtime_error("failed to parse teleoperation URDF/SRDF");
     }
     robot_model_ = std::make_shared<moveit::core::RobotModel>(urdf_model, srdf_model);
     joint_model_group_ = robot_model_->getJointModelGroup("rm_group");
@@ -433,13 +434,47 @@ private:
     contact_exit_n_ = declare_parameter<double>("canfd_contact_exit_n", 1.0);
     contact_braking_distance_m_ = declare_parameter<double>("canfd_contact_braking_distance_m", 0.0);
     contact_braking_time_s_ = declare_parameter<double>("canfd_contact_braking_time_s", 0.0);
+    contact_retreat_measured_tolerance_m_ = declare_parameter<double>(
+      "canfd_contact_retreat_measured_tolerance_m", contact_retreat_numeric_tolerance_m);
+    contact_retreat_max_steps_ = declare_parameter<int>("canfd_contact_retreat_max_steps", 1);
+    if (declare_parameter<bool>("canfd_contact_admittance_enabled", false)) {
+      contact_admittance_release_n_ = declare_parameter<double>(
+        "canfd_contact_admittance_release_n", contact_limit_n_);
+      contact_admittance_desired_force_n_ = declare_parameter<double>(
+        "canfd_contact_admittance_desired_force_n", contact_admittance_release_n_);
+      contact_admittance_parameters_ = rm_contact_admittance::Parameters{
+        declare_parameter<double>("canfd_contact_admittance_mass_kg", 0.0),
+        declare_parameter<double>("canfd_contact_admittance_damping_n_s_m", 0.0),
+        declare_parameter<double>("canfd_contact_admittance_stiffness_n_m", 0.0),
+        declare_parameter<double>("canfd_contact_admittance_max_velocity_m_s", 0.0),
+        declare_parameter<double>("canfd_contact_admittance_max_acceleration_m_s2", 0.0),
+        declare_parameter<double>("canfd_contact_admittance_max_travel_m", 0.20),
+        declare_parameter<double>("canfd_contact_admittance_max_approach_m", 0.01)};
+      const auto & admittance = *contact_admittance_parameters_;
+      if (!rm_contact_admittance::valid(admittance) ||
+        !(contact_exit_n_ <= contact_admittance_release_n_ &&
+        contact_admittance_release_n_ <= contact_limit_n_) ||
+        !(0.0 < contact_admittance_desired_force_n_ &&
+        contact_admittance_desired_force_n_ <= contact_admittance_release_n_) ||
+        admittance.max_retreat_m > 0.20 || admittance.max_approach_m > 0.01)
+      {
+        throw std::runtime_error("invalid CANFD contact admittance parameters");
+      }
+    }
+    contact_retreat_joint_limit_rad_ =
+      declare_parameter<double>("canfd_contact_retreat_joint_limit_rad", 0.03);
     const auto offset = declare_parameter<std::vector<double>>(
       "canfd_contact_tcp_offset_m", std::vector<double>{});
-    contact_tip_ = robot_model_->getLinkModel("Link6");
+    contact_tip_ = joint_model_group_->isChain() ?
+      joint_model_group_->getLinkModels().back() : nullptr;
     if (!contact_tip_ ||
       robot_model_->getModelFrame() != "base_link" || offset.size() != 3 ||
+      !(contact_retreat_joint_limit_rad_ > 0.0 && contact_retreat_joint_limit_rad_ <= 0.05) ||
       !std::isfinite(contact_braking_distance_m_) || contact_braking_distance_m_ < 0.0 ||
       !std::isfinite(contact_braking_time_s_) || contact_braking_time_s_ < 0.0 ||
+      !std::isfinite(contact_retreat_measured_tolerance_m_) ||
+      contact_retreat_measured_tolerance_m_ < 0.0 ||
+      contact_retreat_max_steps_ < 1 ||
       ((contact_braking_distance_m_ == 0.0) != (contact_braking_time_s_ == 0.0)) ||
       !std::all_of(offset.begin(), offset.end(), [](double x) {return std::isfinite(x);}) ||
       !(0.0 < contact_exit_n_ && contact_exit_n_ < contact_enter_n_ &&
@@ -447,7 +482,7 @@ private:
       contact_limit_n_ < contact_stop_n_ && contact_stop_n_ <= 200.0 &&
       0.0 < contact_stop_torque_nm_ && contact_stop_torque_nm_ <= 7.0))
     {
-      throw std::runtime_error("invalid CANFD contact limits, model frame or Link6 TCP offset");
+      throw std::runtime_error("invalid CANFD contact limits, model frame or TCP offset");
     }
     contact_tcp_offset_ = Eigen::Vector3d(offset[0], offset[1], offset[2]);
     contact_wrench_subscription_ = create_subscription<geometry_msgs::msg::WrenchStamped>(
@@ -465,28 +500,34 @@ private:
     // 保存诊断消息的发布时间，供 safety_ready() 检查状态是否过期。
     contact_status_stamp_ = rclcpp::Time(message->header.stamp, get_clock()->get_clock_type());
     for (const auto & status : message->status) {
-      // 诊断数组可能包含多个条目，只读取力控节点报告的当前末端连杆状态。
-      if (status.name != "RM contact force controller" || status.hardware_id != contact_tip_->getName()) {
+      // 诊断头声明补偿输出坐标系。hardware_id 标识传感器，可能与末端连杆不同。
+      // 兼容未填写诊断头的旧发布者。
+      const auto & frame = message->header.frame_id.empty() ? status.hardware_id :
+        message->header.frame_id;
+      if (status.name != "RM contact force controller" || frame != contact_tip_->getName()) {
         continue;
       }
-      // 诊断键值对使用字符串。找不到 payload_identified=True 时，迭代器等于 end()。
-      const auto identified = std::find_if(status.values.begin(), status.values.end(), [](const auto & value) {
+      const auto validated = std::find_if(status.values.begin(), status.values.end(), [](const auto & value) {
+          return value.key == "compensation_validated";
+        });
+      const bool ready = validated != status.values.end() ? validated->value == "True" :
+        std::any_of(status.values.begin(), status.values.end(), [](const auto & value) {
           return value.key == "payload_identified" && value.value == "True";
         });
       // 训练和验证采样的状态文本都以 "collecting " 开头。rfind(..., 0) 只检查开头。
       const bool collecting = std::any_of(status.values.begin(), status.values.end(), [](const auto & value) {
           return value.key == "payload_status" && value.value.rfind("collecting ", 0) == 0;
         });
-      // 诊断为 OK、已应用负载标定、当前未采样，三个条件都满足才置为就绪。
+      // 诊断为 OK、已应用通过验证的补偿、当前未采样才置为就绪。
       // 测力本身是否有效、新鲜，仍由 safety_ready() 另行检查。
-      contact_payload_ready_ = status.level == status.OK && identified != status.values.end() && !collecting;
+      contact_payload_ready_ = status.level == status.OK && ready && !collecting;
       return;
     }
   }
 
   void on_contact_wrench(const geometry_msgs::msg::WrenchStamped::SharedPtr message)
   {
-    // 输入是力控节点已补偿、扣偏和滤波后的六维力。当前配置下，力和力矩均以 Link6 表达。
+    // 输入是力控节点已补偿、扣偏和滤波后的六维力。当前配置下，力和力矩均以规划组的末端连杆坐标系表达。
     // 给消息时间戳指定桥所用的时钟类型，便于与 now() 和上一帧时间比较。
     const rclcpp::Time stamp(message->header.stamp, get_clock()->get_clock_type());
     const Eigen::Vector3d force(message->wrench.force.x, message->wrench.force.y, message->wrench.force.z);
@@ -513,7 +554,7 @@ private:
       *collision_state_, joint_model_group_, contact_tip_, contact_tcp_offset_, measured_position_);
     // linear() 取位姿的旋转部分。旋转改变反力的坐标分量，但保留合力大小。
     contact_force_base_ = pose.linear() * force;
-    // 停止门限只比较 Link6 原点处的力矩模长，无需旋转力矩或换算参考点。
+    // 停止门限只比较末端连杆原点处的力矩模长，无需旋转力矩或换算参考点。
     contact_torque_norm_ = torque.norm();
     if (!continuous) {
       // 反馈中断后重新积累连续样本，避免把断流时间计入接触或释放确认。
@@ -552,7 +593,9 @@ private:
       contact_limiting_ = true;
       contact_limit_direction_ = contact_force_base_ / force_n;
     }
-    if (force_n >= contact_limit_n_ && !contact_retreat_direction_) {
+    if (!contact_admittance_parameters_ &&
+      force_n >= contact_limit_n_ && !contact_retreat_direction_)
+    {
       // 记住最先跨过调节上限的方向，下一次控制前合力回落也会触发退让。
       contact_retreat_direction_ = contact_limit_direction_;
     }
@@ -842,11 +885,17 @@ private:
   bool prepare_contact_retreat(const JointVector & reference)
   {
     const auto & direction = *contact_retreat_direction_;
+    const bool above_limit = contact_force_base_.norm() >= contact_limit_n_;
+    if (above_limit && contact_force_base_.dot(direction) <= 0.0) {
+      trip("CANFD contact force direction changed during retreat");
+      return false;
+    }
+    constexpr double step_m = 0.001;
     if (!contact_retreat_goal_) {
-      // 每次接触只计算一个 1 mm 卸载终点。目标在卸载期间固定，主臂和 ABG 无法覆盖它。
+      // 锁定首段卸载方向和原点。主臂和 ABG 不得覆盖退让目标。
       contact_retreat_goal_ = contact_retreat_goal(
         *collision_state_, joint_model_group_, contact_tip_, contact_tcp_offset_,
-        reference, 0.001 * direction);
+        reference, step_m * direction, contact_retreat_joint_limit_rad_);
       if (!contact_retreat_goal_) {
         trip("CANFD contact retreat goal could not be mapped to joint space");
         return false;
@@ -854,12 +903,45 @@ private:
       contact_retreat_origin_ = contact_position(reference);
       contact_retreat_measured_origin_ = contact_position(measured_position_);
       contact_retreat_start_ = std::chrono::steady_clock::now();
+      contact_retreat_step_start_ = contact_retreat_start_;
+      contact_retreat_steps_ = 1;
       RCLCPP_INFO(get_logger(), "CANFD contact retreat started");
+      return true;
     }
-    if (contact_force_base_.norm() >= contact_limit_n_ && contact_force_base_.dot(direction) <= 0.0) {
-      trip("CANFD contact force direction changed during retreat");
+
+    if (contact_retreat_max_steps_ == 1 || !above_limit) {
+      return true;
+    }
+    // 下一段开始前，参考和实测都必须先到达当前退让目标附近。
+    const bool reference_arrived = max_abs_error(reference, *contact_retreat_goal_) <= 1e-8;
+    constexpr double measured_goal_tolerance_m = 0.0001;
+    const bool feedback_arrived = (contact_position(measured_position_) -
+      contact_position(*contact_retreat_goal_)).norm() <= measured_goal_tolerance_m;
+    const auto now_steady = std::chrono::steady_clock::now();
+    if (!reference_arrived || !feedback_arrived) {
+      if (std::chrono::duration<double>(now_steady - contact_retreat_step_start_).count() >
+        goal_settle_timeout_s_)
+      {
+        trip("CANFD contact retreat did not reach its step target");
+        return false;
+      }
+      return true;
+    }
+    if (contact_retreat_steps_ >= contact_retreat_max_steps_) {
+      trip("CANFD contact retreat travel limit reached while force remains high");
       return false;
     }
+    auto next_goal = contact_retreat_goal(
+      *collision_state_, joint_model_group_, contact_tip_, contact_tcp_offset_,
+      reference, step_m * direction, contact_retreat_joint_limit_rad_);
+    if (!next_goal) {
+      trip("CANFD contact retreat goal could not be mapped to joint space");
+      return false;
+    }
+    contact_retreat_goal_ = next_goal;
+    contact_retreat_step_start_ = now_steady;
+    ++contact_retreat_steps_;
+    RCLCPP_INFO(get_logger(), "CANFD contact retreat continued (step %d)", contact_retreat_steps_);
     return true;
   }
 
@@ -870,11 +952,22 @@ private:
     const double after = (contact_position(next) - contact_retreat_origin_).dot(direction);
     const double measured =
       (contact_position(measured_position_) - contact_retreat_measured_origin_).dot(direction);
-    constexpr double tolerance_m = 1e-6;
+    constexpr double tolerance_m = contact_retreat_numeric_tolerance_m;
+    if (contact_admittance_parameters_) {
+      const double travel_limit = contact_admittance_parameters_->max_retreat_m -
+        (contact_admittance_used_m_ - contact_admittance_.position());
+      if (after > travel_limit + tolerance_m ||
+        measured > travel_limit + contact_retreat_measured_tolerance_m_)
+      {
+        trip("CANFD contact admittance exceeded its travel limit");
+        return false;
+      }
+    }
     const double elapsed = std::chrono::duration<double>(
       std::chrono::steady_clock::now() - contact_retreat_start_).count();
     // Ruckig 先消化上一拍的速度与加速度。参考和实测都要留在制动位移预算内。
-    if (std::min(after, measured) < -contact_braking_distance_m_ - tolerance_m ||
+    if (contact_retreat_exceeds_braking_distance(
+        after, measured, contact_braking_distance_m_, contact_retreat_measured_tolerance_m_) ||
       (!contact_retreat_reversing_ && contact_braking_time_s_ > 0.0 && elapsed > contact_braking_time_s_) ||
       (!contact_retreat_reversing_ && contact_braking_time_s_ == 0.0 && after < before - tolerance_m) ||
       (contact_retreat_reversing_ && after < contact_retreat_furthest_m_ - tolerance_m))
@@ -890,6 +983,107 @@ private:
       contact_retreat_furthest_m_ = std::max(contact_retreat_furthest_m_, after);
     }
     return true;
+  }
+
+  bool prepare_contact_admittance(const JointVector & reference)
+  {
+    const double force_n = contact_force_base_.norm();
+    if (!contact_travel_direction_ && force_n >= contact_warning_n_) {
+      contact_travel_direction_ = contact_force_base_ / force_n;
+      contact_travel_reference_origin_ = contact_position(reference);
+      contact_travel_measured_origin_ = contact_position(measured_position_);
+    }
+    if (!contact_retreat_direction_ && force_n <= contact_limit_n_) {
+      return true;
+    }
+    if (contact_retreat_direction_ && force_n < contact_admittance_release_n_) {
+      contact_retreat_direction_.reset();
+      contact_retreat_goal_.reset();
+      if (canfd_abg_) {
+        canfd_abg_->clear();
+      }
+      RCLCPP_INFO(get_logger(), "CANFD contact admittance ended; Ruckig tracking resumed");
+      return true;
+    }
+    const auto now_steady = std::chrono::steady_clock::now();
+    if (!contact_retreat_direction_) {
+      contact_retreat_direction_ = contact_force_base_ / force_n;
+      contact_retreat_origin_ = contact_position(reference);
+      contact_retreat_measured_origin_ = contact_position(measured_position_);
+      contact_retreat_start_ = now_steady;
+      contact_retreat_reversing_ = false;
+      contact_retreat_furthest_m_ = 0.0;
+      contact_admittance_.reset();
+      contact_admittance_progress_m_ = 0.0;
+      contact_admittance_progress_time_ = now_steady;
+      RCLCPP_INFO(get_logger(), "CANFD contact retreat started (admittance)");
+    }
+    const auto & direction = *contact_retreat_direction_;
+    const double force_error_n = force_n - contact_admittance_desired_force_n_;
+    const bool above_target = force_error_n > 0.0;
+    if (above_target && contact_force_base_.dot(direction) <= 0.0) {
+      trip("CANFD contact force direction changed during retreat");
+      return false;
+    }
+    const double measured =
+      (contact_position(measured_position_) - contact_retreat_measured_origin_).dot(direction);
+    const double planned = (contact_position(reference) - contact_retreat_origin_).dot(direction);
+    const auto & parameters = *contact_admittance_parameters_;
+    // Leave room for servo tracking and the commanded stop within the hard envelope.
+    const double retreat_margin_m = std::min(0.0005, 0.05 * parameters.max_retreat_m);
+    const double remaining = std::max(
+      0.0, parameters.max_retreat_m - retreat_margin_m - contact_admittance_used_m_);
+    constexpr double progress_resolution_m = 0.00005;
+    // At or below the desired force, only positive force error can demand progress.
+    if (!above_target || measured >= contact_admittance_progress_m_ + progress_resolution_m) {
+      contact_admittance_progress_m_ = measured;
+      contact_admittance_progress_time_ = now_steady;
+    }
+    if (above_target && remaining <= contact_retreat_numeric_tolerance_m &&
+      measured + progress_resolution_m >= contact_admittance_.position())
+    {
+      trip("CANFD contact admittance travel limit reached while force remains high");
+      return false;
+    }
+    if (above_target &&
+      std::chrono::duration<double>(now_steady - contact_admittance_progress_time_).count() >
+      goal_settle_timeout_s_)
+    {
+      trip("CANFD contact admittance made no measured retreat progress");
+      return false;
+    }
+    contact_admittance_used_m_ += contact_admittance_.step(
+      parameters, force_error_n, measured, 1.0 / control_rate_hz_, remaining);
+    contact_retreat_goal_ = contact_retreat_goal(
+      *collision_state_, joint_model_group_, contact_tip_, contact_tcp_offset_, reference,
+      std::max(0.0, contact_admittance_.position() - planned) * direction,
+      contact_retreat_joint_limit_rad_);
+    if (!contact_retreat_goal_) {
+      trip("CANFD contact admittance goal could not be mapped to joint space");
+      return false;
+    }
+    return true;
+  }
+
+  bool check_contact_travel(const JointVector & next)
+  {
+    if (!contact_travel_direction_) {
+      return true;
+    }
+    const auto & direction = *contact_travel_direction_;
+    const double reference = (contact_position(next) - contact_travel_reference_origin_).dot(direction);
+    const double measured =
+      (contact_position(measured_position_) - contact_travel_measured_origin_).dot(direction);
+    const auto limit = rm_contact_admittance::travel_limit(
+      *contact_admittance_parameters_, reference, measured, contact_retreat_numeric_tolerance_m,
+      contact_retreat_measured_tolerance_m_);
+    if (limit == rm_contact_admittance::TravelLimit::none) {
+      return true;
+    }
+    trip(limit == rm_contact_admittance::TravelLimit::approach ?
+      "CANFD contact admittance approach travel limit reached" :
+      "CANFD contact admittance retreat travel limit reached");
+    return false;
   }
 
   // 目标变化时在线重规划，检查通过后每个 CANFD 周期只发送一个参考点。
@@ -925,7 +1119,15 @@ private:
       // 刚使能时可能还没收到新测力帧，先使用已有的有效测力。
       latch_contact_motion(contact_force_base_.norm(), contact_wrench_stamp_);
     }
-    if (contact_retreat_direction_ && !prepare_contact_retreat(reference)) {
+    if (contact_admittance_parameters_) {
+      const bool was_retreating = contact_retreat_direction_.has_value();
+      if (!prepare_contact_admittance(reference)) {
+        return;
+      }
+      if (was_retreating && !contact_retreat_direction_) {
+        candidate = target_position_;
+      }
+    } else if (contact_retreat_direction_ && !prepare_contact_retreat(reference)) {
       return;
     }
     if (contact_limiting_ && contact_below_exit_since_ &&
@@ -944,6 +1146,22 @@ private:
         }
       }
     }
+    double approach_remaining_m = 0.0;
+    if (contact_travel_direction_) {
+      const auto & direction = *contact_travel_direction_;
+      const double travel = (contact_position(reference) - contact_travel_reference_origin_).dot(direction);
+      const double bound = contact_admittance_parameters_->max_approach_m;
+      const double stopping_margin_m = std::min(0.0002, 0.02 * bound);
+      approach_remaining_m = std::max(0.0, bound - stopping_margin_m + travel);
+      if (!contact_retreat_goal_ && approach_remaining_m <= contact_retreat_numeric_tolerance_m &&
+        (contact_position(candidate) - contact_position(reference)).dot(direction) <
+        -contact_retreat_numeric_tolerance_m &&
+        max_abs_error(canfd_otg_->state().velocity, JointVector{}) <= 1e-4)
+      {
+        trip("CANFD contact admittance approach travel limit reached");
+        return;
+      }
+    }
     const auto step = [&](const JointVector & goal) -> std::optional<rm_ruckig_otg::State> {
         if (contact_retreat_goal_) {
           return canfd_otg_->step(*contact_retreat_goal_, position_check, reason);
@@ -955,7 +1173,8 @@ private:
         const double force_n = std::max(contact_force_base_.norm(), contact_warning_n_);
         const auto limited = limit_contact_goal(
           *collision_state_, joint_model_group_, contact_tip_, contact_tcp_offset_, reference, goal,
-          force_n * contact_limit_direction_, contact_warning_n_, contact_limit_n_, 1.0 / control_rate_hz_);
+          force_n * contact_limit_direction_, contact_warning_n_, contact_limit_n_, 1.0 / control_rate_hz_,
+          contact_travel_direction_ ? &*contact_travel_direction_ : nullptr, approach_remaining_m);
         if (!limited) {
           reason = "contact force goal could not be mapped to joint space";
           return std::nullopt;
@@ -979,7 +1198,9 @@ private:
       trip(reason);
       return;
     }
-    if (contact_retreat_goal_ && !check_contact_retreat(reference, next->position)) {
+    if (!check_contact_travel(next->position) ||
+      (contact_retreat_goal_ && !check_contact_retreat(reference, next->position)))
+    {
       return;
     }
     // 预检可能耗时。发送前重新确认接收超时和 CANFD 端点状态。
@@ -1089,8 +1310,11 @@ private:
     contact_below_exit_since_.reset();
     contact_retreat_direction_.reset();
     contact_retreat_goal_.reset();
+    contact_retreat_steps_ = 0;
     contact_retreat_reversing_ = false;
     contact_retreat_furthest_m_ = 0.0;
+    contact_admittance_used_m_ = 0.0;
+    contact_travel_direction_.reset();
   }
 
   // 状态和硬件使能话题都使用 transient_local QoS，保存最近一次发布值。
@@ -1171,7 +1395,20 @@ private:
   std::optional<rclcpp::Time> contact_transition_start_;
   bool contact_limiting_{false}, contact_retreat_reversing_{false};
   double contact_braking_distance_m_{0.0}, contact_braking_time_s_{0.0};
+  double contact_retreat_measured_tolerance_m_{contact_retreat_numeric_tolerance_m};
+  int contact_retreat_max_steps_{1}, contact_retreat_steps_{0};
+  double contact_retreat_joint_limit_rad_{0.03};
   double contact_retreat_furthest_m_{0.0};
+  std::optional<rm_contact_admittance::Parameters> contact_admittance_parameters_;
+  double contact_admittance_release_n_{0.0};
+  double contact_admittance_desired_force_n_{0.0};
+  rm_contact_admittance::Controller contact_admittance_;
+  double contact_admittance_used_m_{0.0};
+  std::optional<Eigen::Vector3d> contact_travel_direction_;
+  Eigen::Vector3d contact_travel_reference_origin_{Eigen::Vector3d::Zero()};
+  Eigen::Vector3d contact_travel_measured_origin_{Eigen::Vector3d::Zero()};
+  double contact_admittance_progress_m_{0.0};
+  std::chrono::steady_clock::time_point contact_admittance_progress_time_;
   Eigen::Vector3d contact_limit_direction_{Eigen::Vector3d::Zero()};
   Eigen::Vector3d contact_retreat_origin_{Eigen::Vector3d::Zero()};
   Eigen::Vector3d contact_retreat_measured_origin_{Eigen::Vector3d::Zero()};
@@ -1179,6 +1416,7 @@ private:
   std::optional<JointVector> contact_retreat_goal_;
   std::optional<rclcpp::Time> contact_below_exit_since_;
   std::chrono::steady_clock::time_point contact_retreat_start_;
+  std::chrono::steady_clock::time_point contact_retreat_step_start_;
   rclcpp::Subscription<geometry_msgs::msg::WrenchStamped>::SharedPtr contact_wrench_subscription_;
   rclcpp::Subscription<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr contact_status_subscription_;
 

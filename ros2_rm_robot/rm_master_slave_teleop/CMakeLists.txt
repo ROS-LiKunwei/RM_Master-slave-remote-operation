@@ -15,6 +15,7 @@ find_package(rclcpp REQUIRED)
 find_package(rclcpp_action REQUIRED)
 find_package(rm_ros_interfaces REQUIRED)
 find_package(rm_ruckig_otg REQUIRED)
+find_package(rm_contact_admittance REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(srdfdom REQUIRED)
 find_package(std_msgs REQUIRED)
@@ -32,7 +33,8 @@ ament_target_dependencies(teleop_core sensor_msgs trajectory_msgs)
 
 add_executable(rm_teleop_bridge src/rm_teleop_bridge.cpp src/contact_force_limit.cpp)
 target_compile_features(rm_teleop_bridge PUBLIC cxx_std_17)
-target_link_libraries(rm_teleop_bridge teleop_core rm_ruckig_otg::rm_ruckig_otg)
+target_link_libraries(rm_teleop_bridge teleop_core rm_ruckig_otg::rm_ruckig_otg
+  rm_contact_admittance::rm_contact_admittance)
 ament_target_dependencies(rm_teleop_bridge
   control_msgs diagnostic_msgs geometry_msgs moveit_core rclcpp rclcpp_action rm_ros_interfaces sensor_msgs
   srdfdom std_msgs std_srvs trajectory_msgs urdf)
@@ -64,7 +66,7 @@ if(BUILD_TESTING)
   ament_add_gtest(test_teleop_core test/test_teleop_core.cpp)
   target_link_libraries(test_teleop_core teleop_core)
   ament_add_gtest(test_contact_force_limit test/test_contact_force_limit.cpp src/contact_force_limit.cpp)
-  target_link_libraries(test_contact_force_limit teleop_core)
+  target_link_libraries(test_contact_force_limit teleop_core rm_contact_admittance::rm_contact_admittance)
   ament_target_dependencies(test_contact_force_limit moveit_core)
 endif()
 

@@ -87,7 +87,7 @@ public:
     auto srdf_model = std::make_shared<srdf::Model>();
     // 任一模型缺失或 SRDF 无法基于该 URDF 初始化时，不能可靠做限位/碰撞检查。
     if (!urdf_model || semantic.empty() || !srdf_model->initString(*urdf_model, semantic)) {
-      throw std::runtime_error("RViz master requires valid RM65 robot_description and SRDF");
+      throw std::runtime_error("RViz master requires valid robot_description and SRDF");
     }
     // RobotModel 提供运动学拓扑；PlanningScene 在这里用于检查机器人自身碰撞。
     robot_model_ = std::make_shared<moveit::core::RobotModel>(urdf_model, srdf_model);
@@ -151,7 +151,7 @@ public:
       });
     RCLCPP_WARN(
       get_logger(),
-      "RViz RM65 joint master is ready but disabled. It never publishes robot driver commands.");
+      "RViz joint master is ready but disabled. It never publishes robot driver commands.");
   }
 
 private:
@@ -422,7 +422,7 @@ private:
     publish_master_state();
     create_markers();
     response->success = true;
-    response->message = "RViz RM65 master enabled; rotate the six yellow rings";
+    response->message = "RViz master enabled; rotate the six yellow rings";
   }
 
   // InteractiveMarker 反馈回调：处理按下、拖动和释放三类鼠标事件。
@@ -497,7 +497,7 @@ private:
     if (!collision_free()) {
       master_position_ = previous;
       RCLCPP_WARN_THROTTLE(
-        get_logger(), *get_clock(), 1000, "Rejected self-colliding RM65 master target");
+        get_logger(), *get_clock(), 1000, "Rejected self-colliding master target");
       create_markers();
       return;
     }

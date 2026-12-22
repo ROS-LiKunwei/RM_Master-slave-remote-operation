@@ -84,6 +84,7 @@ def plot_bag(topics, limits, output):
         ("Stop request", topics[STOP]),
         ("Contact confirmed", [(t, m) for t, m in topics[LOG] if "CANFD contact confirmed" in m.msg]),
         ("Contact released", [(t, m) for t, m in topics[LOG] if "CANFD contact released" in m.msg]),
+        ("Retreat started", [(t, m) for t, m in topics[LOG] if "CANFD contact retreat started" in m.msg]),
         ("Safety trip", [(t, m) for t, m in topics[STATUS] if "SAFETY TRIP" in m.data]),
     ):
         if rows:

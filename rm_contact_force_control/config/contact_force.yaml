@@ -11,6 +11,7 @@ rm_contact_force:
     payload_com_sensor_m: [0.0, 0.0, 0.0]
     gravity_frame: world
     estimate_base_gravity: false
+    unloaded_baseline: false
     payload_file: ""
     payload_samples_per_pose: 100
     payload_capture_timeout_s: 3.0

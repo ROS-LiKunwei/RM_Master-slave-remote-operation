@@ -1,4 +1,4 @@
-// Offline Cartesian validation planner for the RM65 teleoperation setup.
+// Offline Cartesian validation planner for the six-axis teleoperation setup.
 #include <algorithm>
 #include <cmath>
 #include <fstream>
@@ -72,16 +72,16 @@ void plan(const char * urdf_file, const char * srdf_file, const Joints & start)
   const auto urdf = urdf::parseURDF(load(urdf_file));
   auto srdf = std::make_shared<srdf::Model>();
   if (!urdf || !srdf->initString(*urdf, load(srdf_file))) {
-    throw std::runtime_error("Invalid RM65 model");
+    throw std::runtime_error("Invalid robot model");
   }
   auto model = std::make_shared<moveit::core::RobotModel>(urdf, srdf);
   auto group = model->getJointModelGroup("rm_group");
-  auto tip = model->getLinkModel("Link6");
+  const auto * tip = group && group->isChain() ? group->getLinkModels().back() : nullptr;
   const std::vector<std::string> joints{"joint1", "joint2", "joint3", "joint4", "joint5", "joint6"};
   if (!group || !tip || model->getModelFrame() != "base_link" ||
     group->getVariableNames() != joints)
   {
-    throw std::runtime_error("Expected the six-axis RM65 model in base_link with tip Link6");
+    throw std::runtime_error("Expected a six-axis rm_group chain in base_link");
   }
   planning_scene::PlanningScene scene(model);
   moveit::core::RobotState state(model);
@@ -142,7 +142,7 @@ void plan(const char * urdf_file, const char * srdf_file, const Joints & start)
   std::cerr << "Samples: " << samples.size() << ", joint peaks v/a/j: " <<
     max_v << " / " << max_a << " / " << max_j << '\n';
   if (max_v > 0.60 || max_a > 2.0 || max_j > 15.0) {
-    throw std::runtime_error("Sampled joint motion exceeds the RM65 validation limits");
+    throw std::runtime_error("Sampled joint motion exceeds the validation limits");
   }
   std::cout << "time_s,joint1,joint2,joint3,joint4,joint5,joint6,x_m,y_m,z_m\n";
   std::cout << std::setprecision(15);

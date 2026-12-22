@@ -73,9 +73,40 @@ class Payload:
         return gravity_in_sensor(pose.sensor_from_reference, self.gravity_in_reference)
 
 
+@dataclass(frozen=True)
+class UnloadedBaseline:
+    bias: np.ndarray
+
+    def __post_init__(self):
+        if self.bias.shape != (6,) or not np.isfinite(self.bias).all():
+            raise ValueError("invalid unloaded wrench baseline")
+
+    @staticmethod
+    def sensor_gravity(pose):
+        return pose.gravity
+
+    def residual(self, pose):
+        error = pose.wrench - self.bias
+        return np.linalg.norm(error[:3]), np.linalg.norm(error[3:])
+
+
 def gravity_angle(a, b):
     cosine = np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b))
     return math.degrees(math.acos(float(np.clip(cosine, -1.0, 1.0))))
+
+
+def check_gravity_spread(gravity):
+    centered = gravity - gravity.mean(axis=0)
+    if np.linalg.svd(centered / GRAVITY, compute_uv=False)[-1] < 0.12:
+        raise ValueError("gravity directions are insufficiently diverse; tilt around more than one axis")
+    return centered
+
+
+def identify_unloaded(poses):
+    if len(poses) < 6:
+        raise ValueError("capture at least six distinct training orientations")
+    check_gravity_spread(np.stack([pose.gravity for pose in poses]))
+    return UnloadedBaseline(np.mean([pose.wrench for pose in poses], axis=0))
 
 
 def identify(poses, estimate_gravity=False):
@@ -99,10 +130,7 @@ def identify(poses, estimate_gravity=False):
         g = rotations @ gravity
     else:
         g = np.stack([p.gravity for p in poses])
-    g_centered = g - g.mean(axis=0)
-    singular = np.linalg.svd(g_centered / GRAVITY, compute_uv=False)
-    if singular[-1] < 0.12:
-        raise ValueError("gravity directions are insufficiently diverse; tilt around more than one axis")
+    g_centered = check_gravity_spread(g)
     if not estimate_gravity:
         mass = float(np.sum(g_centered * (f - f.mean(axis=0))) / np.sum(g_centered ** 2))
     if mass <= 1e-6:
@@ -132,10 +160,7 @@ def save_payload(path, model, source, poses, validations):
         return result
 
     document = {
-        "version": 2 if model.gravity_in_reference is not None else 1,
         "source": source,
-        "mass_kg": model.mass,
-        "com_sensor_m": model.com.tolist(),
         "bias_sensor_si": model.bias.tolist(),
         "training_poses": [measured_pose(p) for p in poses],
         "validation_poses": [{**measured_pose(p),
@@ -143,8 +168,13 @@ def save_payload(path, model, source, poses, validations):
                               "torque_error_nm": float(model.residual(p)[1])}
                              for p in validations],
     }
-    if model.gravity_in_reference is not None:
-        document["gravity_in_reference_m_s2"] = model.gravity_in_reference.tolist()
+    if isinstance(model, UnloadedBaseline):
+        document["version"] = 3
+    else:
+        document.update(version=2 if model.gravity_in_reference is not None else 1,
+                        mass_kg=model.mass, com_sensor_m=model.com.tolist())
+        if model.gravity_in_reference is not None:
+            document["gravity_in_reference_m_s2"] = model.gravity_in_reference.tolist()
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False, encoding="utf-8") as file:
@@ -157,14 +187,41 @@ def save_payload(path, model, source, poses, validations):
             temporary.unlink(missing_ok=True)
 
 
-def load_payload(path, source):
+def load_payload(path, source, force_error=2.0, torque_error=0.20):
     with Path(path).expanduser().open(encoding="utf-8") as file:
         document = json.load(file)
     fixed_base = source.get("estimate_base_gravity", False)
-    if document.get("version") != (2 if fixed_base else 1) or document.get("source") != source:
+    unloaded = source.get("unloaded_baseline", False)
+    version = 3 if unloaded else (2 if fixed_base else 1)
+    if document.get("version") != version or document.get("source") != source:
         raise ValueError("payload file was generated for a different sensor setup")
     if len(document.get("validation_poses", [])) < 2:
         raise ValueError("payload file has insufficient independent validation")
+    if unloaded:
+        groups = []
+        seen = []
+        for key in ("training_poses", "validation_poses"):
+            group = []
+            for record in document.get(key, []):
+                gravity = np.asarray(record["gravity_sensor"], dtype=float)
+                wrench = np.asarray(record["wrench_si"], dtype=float)
+                if (gravity.shape != (3,) or not np.isfinite(gravity).all() or
+                        np.linalg.norm(gravity) < GRAVITY * 0.9 or
+                        wrench.shape != (6,) or not np.isfinite(wrench).all()):
+                    raise ValueError("invalid saved unloaded pose")
+                if any(gravity_angle(gravity, pose.gravity) < 5.0 for pose in seen):
+                    raise ValueError("saved unloaded poses are not distinct")
+                pose = Pose(gravity, wrench)
+                seen.append(pose)
+                group.append(pose)
+            groups.append(group)
+        fitted = identify_unloaded(groups[0])
+        saved = UnloadedBaseline(np.asarray(document["bias_sensor_si"], dtype=float))
+        if not np.allclose(fitted.bias, saved.bias, rtol=0.0, atol=1e-9):
+            raise ValueError("saved unloaded bias differs from the training poses")
+        if any(f > force_error or m > torque_error for f, m in map(saved.residual, seen)):
+            raise ValueError("saved unloaded pose exceeds current residual limits")
+        return saved
     return Payload(float(document["mass_kg"]), np.asarray(document["com_sensor_m"], dtype=float),
                    np.asarray(document["bias_sensor_si"], dtype=float),
                    np.asarray(document["gravity_in_reference_m_s2"], dtype=float) if fixed_base else None)
@@ -174,9 +231,10 @@ class Identification:
     """Collect and validate one unloaded, stationary pose at a time."""
 
     def __init__(self, samples, pose_timeout, max_angle, max_motion, force_error, torque_error,
-                 estimate_gravity=False):
+                 estimate_gravity=False, unloaded=False):
         options = (pose_timeout, max_angle, max_motion, force_error, torque_error)
-        if samples < 2 or not all(math.isfinite(x) and x > 0.0 for x in options):
+        if (samples < 2 or (unloaded and estimate_gravity) or
+                not all(math.isfinite(x) and x > 0.0 for x in options)):
             raise ValueError("invalid static payload identification settings")
         self.sample_count = samples
         self.pose_timeout = pose_timeout
@@ -185,6 +243,7 @@ class Identification:
         self.force_error = force_error
         self.torque_error = torque_error
         self.estimate_gravity = estimate_gravity
+        self.unloaded = unloaded
         self.reset()
 
     def reset(self):
@@ -268,7 +327,8 @@ class Identification:
             raise ValueError("wait for the pose capture to finish")
         self.training_residuals.clear()
         try:
-            model = identify(self.training, self.estimate_gravity)
+            model = (identify_unloaded(self.training) if self.unloaded else
+                     identify(self.training, self.estimate_gravity))
         except ValueError as error:
             self.status = f"fit failed: {error}"
             raise
@@ -283,5 +343,6 @@ class Identification:
             raise ValueError(reason)
         self.model = model
         self.validation.clear()
-        self.status = f"fit ready: {model.mass:.4f} kg; collect two independent validation poses"
+        result = "unloaded bias" if self.unloaded else f"{model.mass:.4f} kg"
+        self.status = f"fit ready: {result}; collect two independent validation poses"
         return model

@@ -1038,8 +1038,7 @@ void RmArm::Set_UDP_Configuration(
 void RmArm::Get_Arm_Version()
 {
   // ArmSoftwareInfo arm_software_info;
-  rm_arm_software_version_t arm_software_info;
-  char product_version[100];
+  rm_arm_software_version_t arm_software_info{};
   int32_t res;
   // res = Rm_Api.Service_Get_Arm_Software_Info(m_sockhand, &arm_software_info);
   res = Rm_Api.rm_get_arm_software_info(robot_handle, &arm_software_info);
@@ -1052,13 +1051,13 @@ void RmArm::Get_Arm_Version()
       controller_type = 3;
     }
     RCLCPP_INFO(this->get_logger(), "product_version = %s", arm_software_info.product_version);
-    std::snprintf(
-      product_version, sizeof(product_version), "%s", arm_software_info.product_version);
+    // Fallback for firmware that does not answer the robot-info query.
     Udp_RM_Joint.control_version = 1;
-    for (int i = 0; i < 10; i++) {
-      if (product_version[i] == 'F') {
-        if (product_version[i - 1] != 'T')
-        {Udp_RM_Joint.control_version = 2;}
+    const std::string product_version(arm_software_info.product_version);
+    for (std::size_t i = 0; i < product_version.size(); ++i) {
+      if (product_version[i] == 'F' && (i == 0 || product_version[i - 1] != 'T')) {
+        Udp_RM_Joint.control_version = 2;
+        break;
       }
     }
     // RCLCPP_INFO (this->get_logger(),"control_version = %d",Udp_RM_Joint.control_version);
@@ -1069,13 +1068,27 @@ void RmArm::Get_Arm_Version()
 
 void RmArm::Get_Controller_Version()
 {
-  rm_robot_info_t robot_info;
+  rm_robot_info_t robot_info{};
   int32_t res;
   res = Rm_Api.rm_get_robot_info(robot_handle, &robot_info);
   if (res == 0) {
     controller_version = robot_info.robot_controller_version;
     RCLCPP_INFO(this->get_logger(), "controller version : %d", controller_version);
-
+    switch (robot_info.force_type) {
+      case RM_MODEL_RM_SF_E:
+      case RM_MODEL_RM_ISF_E:
+      case RM_MODEL_RM_ISFV_E:
+        Udp_RM_Joint.control_version = 2;
+        break;
+      case RM_MODEL_RM_ZF_E:
+        Udp_RM_Joint.control_version = 3;
+        break;
+      default:
+        Udp_RM_Joint.control_version = 1;
+        break;
+    }
+    RCLCPP_INFO(
+      this->get_logger(), "force sensor type: %d", static_cast<int>(robot_info.force_type));
   } else {
     RCLCPP_INFO(this->get_logger(), "Service_Get_Arm_Software_Version error = %d", res);
   }

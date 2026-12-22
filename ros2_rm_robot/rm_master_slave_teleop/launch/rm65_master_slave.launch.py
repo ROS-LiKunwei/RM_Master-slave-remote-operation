@@ -1,4 +1,4 @@
-"""RM65 主从遥操作系统的 ROS 2 Launch 入口。
+"""RM65 / RML63 III 主从遥操作系统的 ROS 2 Launch 入口。
 
 运行方式示例：
     ros2 launch rm_master_slave_teleop rm65_master_slave.launch.py
@@ -17,7 +17,7 @@ from ament_index_python.packages import get_package_share_directory
 # LaunchDescription 是整个 launch 文件最终返回的“动作列表”容器。
 from launch import LaunchDescription
 # DeclareLaunchArgument 声明可由命令行以 ``参数名:=值`` 覆盖的启动参数。
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, OpaqueFunction
 # IfCondition 根据一个布尔表达式决定是否执行某个 Action（这里用于决定是否启动 RViz）。
 from launch.conditions import IfCondition
 # Command：在 launch 执行阶段运行外部命令，并把标准输出作为替换结果。
@@ -30,41 +30,38 @@ from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
 
-def generate_launch_description():
-    """构造并返回本系统的启动描述；这是 ROS 2 Python launch 的固定入口。"""
-
-    # get_package_share_directory() 返回“已安装/已索引”的包 share 目录。
-    # 本 launch 同时使用三个包：
-    #   1. 当前包：遥操作参数和 RViz 配置；
-    #   2. rm_description：RM65 的 Xacro/URDF；
-    #   3. rm_65_config：MoveIt 使用的 SRDF 语义模型。
+def _launch_nodes(context):
     package_share = get_package_share_directory("rm_master_slave_teleop")
     description_share = get_package_share_directory("rm_description")
-    moveit_share = get_package_share_directory("rm_65_config")
+    rml63 = LaunchConfiguration("robot_model").perform(context) == "rml63_iii_6fb"
+    if rml63:
+        moveit_share = get_package_share_directory("rm_63_config")
+        model_file = "rml_63.urdf.xacro"
+        semantic_file = "rml_63_description.srdf"
+        model_args = " base_type:=base_link_III link6_type:=Link6_6fb"
+    else:
+        moveit_share = get_package_share_directory("rm_65_config")
+        model_file = "rm_65.urdf.xacro"
+        semantic_file = "rm_65_description.srdf"
+        model_args = " link6_type:=Link6_6fb"
 
-    # os.path.join(a, b, c) 只是拼路径，不会立即读取文件。
-    model_path = os.path.join(description_share, "urdf", "rm_65.urdf.xacro")
-    semantic_path = os.path.join(
-        moveit_share, "config", "rm_65_description.srdf"
-    )
+    model_path = os.path.join(description_share, "urdf", model_file)
+    semantic_path = os.path.join(moveit_share, "config", semantic_file)
     config_path = os.path.join(package_share, "config", "rm65_teleop.yaml")
     rviz_path = os.path.join(package_share, "rviz", "rm65_master_slave.rviz")
+    bridge_config = LaunchConfiguration("bridge_config").perform(context)
+    if rml63:
+        bridge_parameters = [
+            config_path,
+            os.path.join(package_share, "config", "rml63_iii_6fb_teleop.yaml"),
+        ]
+        if bridge_config:
+            bridge_parameters.append(bridge_config)
+    else:
+        bridge_parameters = [bridge_config or config_path]
 
-    # robot_description 最终是一个字符串形式的 URDF XML。
-    # Command([...]) 等价于在 launch 执行阶段调用：
-    #   xacro <model_path> link6_type:=Link6_6fb
-    # 列表里的 " " 很重要：Launch substitution 会直接拼接各片段，因此要显式留空格。
-    # xacro 的标准输出就是展开后的完整 URDF。
     robot_description = ParameterValue(
-        Command(
-            [
-                FindExecutable(name="xacro"),
-                " ",
-                model_path,
-                " link6_type:=Link6_6fb",
-            ]
-        ),
-        # 显式声明为 str，使生成的 XML 被作为字符串 ROS 参数传给节点。
+        Command([FindExecutable(name="xacro"), " ", model_path, model_args]),
         value_type=str,
     )
 
@@ -80,7 +77,6 @@ def generate_launch_description():
     canfd_abg_enabled = LaunchConfiguration("canfd_abg_enabled")
     start_rviz = LaunchConfiguration("start_rviz")
     start_master = LaunchConfiguration("start_master")
-    bridge_config = LaunchConfiguration("bridge_config")
 
     # 启动虚拟“主臂”模型的 robot_state_publisher。
     # namespace + name 组成完整节点名：
@@ -93,7 +89,7 @@ def generate_launch_description():
         output="screen",
         parameters=[
             {
-                # 用同一份 RM65 URDF 根据虚拟主臂关节角发布 TF。
+                # 用当前机型的 URDF 根据虚拟主臂关节角发布 TF。
                 "robot_description": robot_description,
                 # 给该模型发布的全部 TF frame 加 master/ 前缀，避免与真实臂 TF 重名。
                 "frame_prefix": "master/",
@@ -114,7 +110,7 @@ def generate_launch_description():
             # 参数列表按顺序合并。先加载 YAML 中 rm_teleop_bridge.ros__parameters，
             # 再用下面的字典覆盖/补充同名参数。因此命令行 launch 参数会覆盖 YAML
             # 里的 output_mode 和 allow_hardware_output 默认值。
-            bridge_config,
+            *bridge_parameters,
             {
                 "robot_description": robot_description,
                 "robot_description_semantic": robot_description_semantic,
@@ -158,39 +154,65 @@ def generate_launch_description():
         condition=IfCondition(start_rviz),
     )
 
-    # LaunchDescription 中的 Action 通常按列表顺序被访问：先声明参数，再创建节点。
-    # 声明必须覆盖上面 LaunchConfiguration 引用的同名参数。
-    return LaunchDescription(
-        [
-            DeclareLaunchArgument(
-                "output_mode",
-                # 默认 dry_run 只进行计算/检查，不向真实硬件输出运动命令。
-                default_value="dry_run",
-                # choices 在 launch 参数解析阶段限制合法字符串，拼错会直接报错。
-                choices=["dry_run", "trajectory_action", "canfd_stream"],
-                description="Backend selected by the bridge; dry_run cannot move hardware.",
+    nodes = [master_state_publisher, bridge, master, rviz]
+    if rml63:
+        display_feedback = LaunchConfiguration("start_feedback_model")
+        nodes.extend([
+            Node(
+                package="robot_state_publisher",
+                executable="robot_state_publisher",
+                name="rml63_feedback_state_publisher",
+                parameters=[{
+                    "robot_description": robot_description,
+                    # The unloaded baseline rejects feedback TF older than 40 ms.
+                    "publish_frequency": 100.0,
+                }],
+                condition=IfCondition(display_feedback),
             ),
-            DeclareLaunchArgument(
-                "allow_hardware_output",
-                # 第一层硬件许可默认关闭。即便改为 true，桥节点启动时的运行时
-                # hardware_enabled 仍为 false，还必须显式调用使能服务并通过安全检查。
-                default_value="false",
-                choices=["true", "false"],
-                description="First hardware interlock; service enable is still required.",
+            Node(
+                package="tf2_ros",
+                executable="static_transform_publisher",
+                name="rml63_master_display_offset",
+                arguments=[
+                    "--x", "-1.0", "--y", "0", "--z", "0",
+                    "--roll", "0", "--pitch", "0", "--yaw", "0",
+                    "--frame-id", "base_link", "--child-frame-id", "master/base_link",
+                ],
+                condition=IfCondition(display_feedback),
             ),
-            # IfCondition 能识别这里的 "true"/"false" 文本；默认启动 RViz。
-            DeclareLaunchArgument("start_rviz", default_value="true"),
-            DeclareLaunchArgument("start_master", default_value="true"),
-            DeclareLaunchArgument("bridge_config", default_value=config_path),
-            DeclareLaunchArgument(
-                "canfd_abg_enabled",
-                default_value="false",
-                choices=["true", "false"],
-                description="Enable bounded ABG master target prediction in CANFD mode.",
-            ),
-            master_state_publisher,
-            bridge,
-            master,
-            rviz,
-        ]
-    )
+        ])
+    return nodes
+
+
+def generate_launch_description():
+    return LaunchDescription([
+        DeclareLaunchArgument(
+            "robot_model", default_value="rm65",
+            choices=["rm65", "rml63_iii_6fb"],
+            description="Robot geometry and bridge joint limits.",
+        ),
+        DeclareLaunchArgument(
+            "output_mode", default_value="dry_run",
+            choices=["dry_run", "trajectory_action", "canfd_stream"],
+            description="Backend selected by the bridge; dry_run cannot move hardware.",
+        ),
+        DeclareLaunchArgument(
+            "allow_hardware_output", default_value="false", choices=["true", "false"],
+            description="First hardware interlock; service enable is still required.",
+        ),
+        DeclareLaunchArgument("start_rviz", default_value="true"),
+        DeclareLaunchArgument("start_master", default_value="true"),
+        DeclareLaunchArgument(
+            "start_feedback_model", default_value="true",
+            description="Publish the slave URDF and RViz display offset for RML63.",
+        ),
+        DeclareLaunchArgument(
+            "bridge_config", default_value="",
+            description="Custom bridge YAML. Applied over the model defaults for RML63.",
+        ),
+        DeclareLaunchArgument(
+            "canfd_abg_enabled", default_value="false", choices=["true", "false"],
+            description="Enable bounded ABG master target prediction in CANFD mode.",
+        ),
+        OpaqueFunction(function=_launch_nodes),
+    ])

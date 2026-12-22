@@ -1,0 +1,4 @@
+rm_teleop_bridge:
+  ros__parameters:
+    # Free-space teleoperation without contact classification or wrench-based motion adjustment.
+    canfd_contact_force_limit_enabled: false

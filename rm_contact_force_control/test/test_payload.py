@@ -93,3 +93,33 @@ def test_fixed_base_rejects_rotation_around_only_one_axis():
         poses.append(Pose(g, MODEL.predict(g), rotation))
     with pytest.raises(ValueError, match="cannot resolve base gravity"):
         identify(poses, estimate_gravity=True)
+
+
+def test_unloaded_baseline_validates_and_reloads_without_payload(tmp_path):
+    ident = Identification(3, 3, 0.5, 0.001, 0.5, 0.06, unloaded=True)
+    ident.training = [Pose(GRAVITY * d, MODEL.bias.copy()) for d in DIRECTIONS]
+    fitted = ident.fit()
+    assert fitted.bias == pytest.approx(MODEL.bias)
+    checks = [
+        Pose(GRAVITY * d / np.linalg.norm(d), MODEL.bias + np.array([0.05, 0, 0, 0, 0, 0]))
+        for d in (np.array([1, 3, 4]), np.array([-3, 1, 2]))
+    ]
+    path = tmp_path / "empty.json"
+    setup = {"unloaded_baseline": True, "control_frame": "link6"}
+    save_payload(path, fitted, setup, ident.training, checks)
+    assert load_payload(path, setup).residual(checks[0]) == pytest.approx((0.05, 0.0))
+    with pytest.raises(ValueError, match="different sensor setup"):
+        load_payload(path, {})
+    with pytest.raises(ValueError, match="current residual limits"):
+        load_payload(path, setup, force_error=0.01)
+
+
+def test_unloaded_baseline_rejects_orientation_dependent_force():
+    ident = Identification(3, 3, 0.5, 0.001, 0.5, 0.06, unloaded=True)
+    ident.training = [Pose(GRAVITY * DIRECTIONS[0], MODEL.bias)] * 6
+    with pytest.raises(ValueError, match="insufficiently diverse"):
+        ident.fit()
+    ident.training = [pose(d) for d in DIRECTIONS]
+    with pytest.raises(ValueError, match="training residual"):
+        ident.fit()
+    assert ident.model is None

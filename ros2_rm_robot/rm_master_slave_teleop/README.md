@@ -21,6 +21,7 @@
 - [功能包接口与安全边界](README_CN.md)
 - [完整代码走读](README_CODE_WALKTHROUGH_CN.md)
 - [RM65-6F CANFD 透传主从遥操作完整方案](README_CANFD_CN.md)
+- [RML63 III 台架适配与验收](README_RML63_III_CN.md)
 
 ## 构建
 
