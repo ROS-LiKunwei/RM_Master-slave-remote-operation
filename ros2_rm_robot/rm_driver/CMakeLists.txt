@@ -23,7 +23,11 @@ find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(rm_ros_interfaces REQUIRED)
 
-set(RM_API_LIBRARY "${CMAKE_CURRENT_SOURCE_DIR}/lib/libapi_cpp.so")
+set(RM_API_DIR "${CMAKE_CURRENT_SOURCE_DIR}/lib")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+  set(RM_API_DIR "${RM_API_DIR}/linux_arm64_c++_v1.1.7")
+endif()
+set(RM_API_LIBRARY "${RM_API_DIR}/libapi_cpp.so")
 
 include_directories(
   ${PROJECT_SOURCE_DIR}
@@ -74,7 +78,7 @@ add_executable(rm_driver src/rm_driver.cpp)
 target_link_libraries(rm_driver ${RM_API_LIBRARY})
 
 set_target_properties(rm_driver PROPERTIES
-  BUILD_RPATH "${CMAKE_CURRENT_SOURCE_DIR}/lib"
+  BUILD_RPATH "${RM_API_DIR}"
   INSTALL_RPATH "$ORIGIN/.."
 )
 
