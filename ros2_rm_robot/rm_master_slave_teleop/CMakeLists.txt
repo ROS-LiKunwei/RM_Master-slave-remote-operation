@@ -59,6 +59,7 @@ install(PROGRAMS scripts/record_tracking.py scripts/plot_tracking.py scripts/run
   scripts/report_canfd_timing.py
   scripts/report_udp_speed.py
   scripts/plot_contact_force_bag.py
+  scripts/rm_single_joint_master.py
   DESTINATION lib/${PROJECT_NAME})
 
 if(BUILD_TESTING)
