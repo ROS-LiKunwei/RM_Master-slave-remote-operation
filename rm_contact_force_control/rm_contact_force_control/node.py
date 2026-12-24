@@ -157,6 +157,10 @@ class ContactForceNode(Node):
             self.create_subscription(Sixforce, topic, self.read_sixforce, qos_profile_sensor_data)
         else:
             self.create_subscription(WrenchStamped, topic, self.read_stamped, qos_profile_sensor_data)
+        # A wrench can arrive before DDS delivers the static and dynamic TFs.
+        self.startup_tf_deadline = time.monotonic() + 3.0
+        self.wrench_tf_ready = False
+        self.startup_tf_waiting = False
         self.create_timer(0.01, self.publish)
         self.get_logger().info(
             f"Waiting for {topic}; load a validated payload or tare in a stationary, unloaded pose")
@@ -312,6 +316,8 @@ class ContactForceNode(Node):
                 gravity = self.live_payload.gravity_in_reference if self.estimate_base_gravity else VERTICAL_GRAVITY
                 force = self.payload_mass * gravity_in_sensor(gravity_rotation, gravity)
                 corrected -= np.r_[force, np.cross(self.payload_com, force)]
+            self.wrench_tf_ready = True
+            self.startup_tf_waiting = False
             # 原始数据用于传感器单轴超限检查。补偿后的数据用于扣偏、坐标变换、合量检查和滤波。
             core.step(now, self.raw, corrected, lambda w: np.r_[matrix @ w[:3], matrix @ w[3:]])
             if core.filtered is not None and core.phase is not Phase.FAULT:
@@ -326,6 +332,12 @@ class ContactForceNode(Node):
                 self.wrench_pub.publish(message)
         except (ValueError, TransformException) as error:
             # 速度失配或 TF 异常会使本帧无法发布。已锁存的故障保留最初原因。
+            if (isinstance(error, TransformException) and not self.wrench_tf_ready
+                    and not self.identification.kind and now < self.startup_tf_deadline
+                    and core.phase is not Phase.FAULT):
+                self.startup_tf_waiting = True
+                return
+            self.startup_tf_waiting = False
             self.identification.cancel_capture(f"capture failed: {error}")
             if core.phase not in (Phase.UNCALIBRATED, Phase.FAULT):
                 core.fault(str(error))
@@ -358,6 +370,9 @@ class ContactForceNode(Node):
         diag.level = (DiagnosticStatus.ERROR if c.phase is Phase.FAULT else
                       DiagnosticStatus.WARN if c.phase in (Phase.UNCALIBRATED, Phase.CALIBRATING)
                       else DiagnosticStatus.OK)
+        if self.startup_tf_waiting and c.phase is not Phase.FAULT:
+            diag.level = DiagnosticStatus.WARN
+            diag.message = "waiting for wrench TF"
         values = {
             "phase": c.phase.value, "fault": c.reason, "wrench_samples": self.received_wrenches,
             "tare_samples": len(c.samples),

@@ -54,9 +54,18 @@ class SingleJointMaster(Node):
         super().__init__("rm_single_joint_master")
         self.gain = self.declare_parameter("j6_gain", 1.0).value
         self.max_delta = self.declare_parameter("j6_max_delta_rad", 0.10).value
+        self.j6_min = self.declare_parameter("j6_min_rad", math.nan).value
+        self.j6_max = self.declare_parameter("j6_max_rad", math.nan).value
+        self.use_j6_position_limits = not (math.isnan(self.j6_min) and math.isnan(self.j6_max))
+        if self.use_j6_position_limits and not (
+                math.isfinite(self.j6_min) and math.isfinite(self.j6_max)
+                and self.j6_min < self.j6_max):
+            raise ValueError("j6_min_rad and j6_max_rad must be finite and ordered")
         self.master_min = self.declare_parameter("master_min_rad", math.nan).value
         self.master_max = self.declare_parameter("master_max_rad", math.nan).value
         self.sync_speed = self.declare_parameter("master_sync_speed_rad_s", 0.10).value
+        self.allow_motor_self_test = self.declare_parameter(
+            "allow_motor_can_self_test_publisher", True).value
         if not math.isfinite(self.gain) or self.gain == 0.0:
             raise ValueError("j6_gain must be finite and nonzero")
         if not math.isfinite(self.max_delta) or self.max_delta <= 0.0:
@@ -134,6 +143,9 @@ class SingleJointMaster(Node):
             return response
 
         current = self.master[0]
+        if self.use_j6_position_limits and not self.j6_min <= self.slave[5] <= self.j6_max:
+            response.message = "slave J6 starts outside the configured position limits"
+            return response
         goal = self.slave[5] / self.gain
         if not (math.isfinite(self.master_min) and math.isfinite(self.master_max)
                 and self.master_min < self.master_max):
@@ -153,11 +165,22 @@ class SingleJointMaster(Node):
         return response
 
     def command_error(self):
-        if self.count_publishers(MASTER_COMMAND_TOPIC) != 1:
-            return "another publisher shares the master position command topic"
         if self.master_command.get_subscription_count() == 0:
             return "master position controller is not subscribed"
-        return ""
+        own = (self.get_namespace(), self.get_name())
+        self_test = ("/", "motor_can_node")
+        publishers = [
+            (endpoint.node_namespace, endpoint.node_name)
+            for endpoint in self.get_publishers_info_by_topic(MASTER_COMMAND_TOPIC)
+        ]
+        if publishers == [own]:
+            return ""
+        if self.allow_motor_self_test and sorted(publishers) == sorted([own, self_test]):
+            subscribers = self.get_subscriptions_info_by_topic(MASTER_COMMAND_TOPIC)
+            if any((endpoint.node_namespace, endpoint.node_name) == self_test
+                   for endpoint in subscribers):
+                return ""
+        return "another publisher shares the master position command topic"
 
     def synchronize(self):
         sync = self.sync
@@ -203,11 +226,14 @@ class SingleJointMaster(Node):
 
         master_origin, slave_origin = self.anchor
         delta = self.gain * (self.master[0] - master_origin)
-        delta = min(self.max_delta, max(-self.max_delta, delta))
+        if self.use_j6_position_limits:
+            j6 = min(self.j6_max, max(self.j6_min, slave_origin[5] + delta))
+        else:
+            j6 = slave_origin[5] + min(self.max_delta, max(-self.max_delta, delta))
         target = JointState()
         target.header.stamp = self.get_clock().now().to_msg()
         target.name = list(JOINTS)
-        target.position = [*slave_origin[:5], slave_origin[5] + delta]
+        target.position = [*slave_origin[:5], j6]
         self.target_publisher.publish(target)
 
 

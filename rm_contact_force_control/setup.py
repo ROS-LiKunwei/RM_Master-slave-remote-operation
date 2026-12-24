@@ -11,6 +11,7 @@ setup(
         ("share/" + name + "/config", ["config/contact_force.yaml"]),
         ("share/" + name + "/launch", [
             "launch/rml63_unloaded_contact.launch.py", "launch/rml63_link6_contact.launch.py",
+            "launch/rml63_static_payload.launch.py",
         ]),
     ],
     install_requires=["setuptools"],
