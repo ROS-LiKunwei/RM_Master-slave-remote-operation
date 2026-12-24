@@ -121,6 +121,9 @@ def _launch_nodes(context):
                 "allow_hardware_output": ParameterValue(
                     allow_hardware_output, value_type=bool
                 ),
+                "require_physical_master_ready": ParameterValue(
+                    LaunchConfiguration("require_physical_master_ready"), value_type=bool
+                ),
             },
         ],
     )
@@ -202,6 +205,8 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument("start_rviz", default_value="true"),
         DeclareLaunchArgument("start_master", default_value="true"),
+        DeclareLaunchArgument(
+            "require_physical_master_ready", default_value="false", choices=["true", "false"]),
         DeclareLaunchArgument(
             "start_feedback_model", default_value="true",
             description="Publish the slave URDF and RViz display offset for RML63.",

@@ -11,18 +11,22 @@
 
   <depend>control_msgs</depend>
   <depend>diagnostic_msgs</depend>
+  <depend>eigen</depend>
   <depend>geometry_msgs</depend>
   <depend>interactive_markers</depend>
   <depend>moveit_core</depend>
+  <depend>nlohmann-json-dev</depend>
+  <depend>rcl_interfaces</depend>
   <depend>rclcpp</depend>
   <depend>rclcpp_action</depend>
   <depend>rm_description</depend>
   <exec_depend>rm_65_config</exec_depend>
   <exec_depend>rm_63_config</exec_depend>
-  <exec_depend>tf2_ros</exec_depend>
+  <depend>tf2_ros</depend>
   <depend>rm_ros_interfaces</depend>
   <depend>rm_ruckig_otg</depend>
   <depend>rm_contact_admittance</depend>
+  <depend>rosbag2_cpp</depend>
   <depend>sensor_msgs</depend>
   <depend>srdfdom</depend>
   <depend>std_msgs</depend>

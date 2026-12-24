@@ -1,0 +1,18 @@
+<?xml version='1.0' encoding='utf-8'?>
+<robot name="ground_master">
+  <group name="master_arm">
+    <joint name="link1_joint" />
+    <joint name="link2_joint" />
+    <joint name="link3_joint" />
+    <joint name="link4_joint" />
+    <joint name="link5_joint" />
+    <joint name="link6_joint" />
+  </group>
+  <!-- Adjacent collision geometry only. Non-adjacent pairs are still checked. -->
+  <disable_collisions link1="base_link" link2="link1_link" reason="Adjacent" />
+  <disable_collisions link1="link1_link" link2="link2_link" reason="Adjacent" />
+  <disable_collisions link1="link2_link" link2="link3_link" reason="Adjacent" />
+  <disable_collisions link1="link3_link" link2="link4_link" reason="Adjacent" />
+  <disable_collisions link1="link4_link" link2="link5_link" reason="Adjacent" />
+  <disable_collisions link1="link5_link" link2="link6_link" reason="Adjacent" />
+</robot>

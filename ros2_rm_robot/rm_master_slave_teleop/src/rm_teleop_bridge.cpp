@@ -91,6 +91,17 @@ public:
     // 第一层硬件互锁。即使为 true，hardware_enabled_ 启动时仍是 false，
     // 必须再显式调用 /rm_teleop/set_hardware_enabled 才可能解锁。
     allow_hardware_output_ = declare_parameter<bool>("allow_hardware_output", false);
+    if (declare_parameter<bool>("require_physical_master_ready", false)) {
+      physical_master_subscription_ = create_subscription<std_msgs::msg::Bool>(
+        "/rm_teleop/physical_master/ready", rclcpp::QoS(1).reliable().transient_local(),
+        [this](const std_msgs::msg::Bool & message) {
+          physical_master_ready_ = message.data;
+          last_physical_master_ready_ = now();
+          if (!physical_master_ready_ && hardware_enabled_) {
+            trip("physical master lost alignment, feedback or collision clearance");
+          }
+        });
+    }
 
     // 后端端点、控制周期及所有运行时安全阈值。
     action_name_ = declare_parameter<std::string>(
@@ -626,6 +637,13 @@ private:
   // 汇总每个控制周期和服务解锁前都必须成立的安全前置条件。
   bool safety_ready(std::string & reason) const
   {
+    if (physical_master_subscription_ &&
+      (!physical_master_ready_ ||
+      (now() - last_physical_master_ready_).seconds() > target_timeout_s_))
+    {
+      reason = "physical master readiness is missing, false or stale";
+      return false;
+    }
     // 1. 最近一次接受的反馈未超过 feedback_timeout 配置时限（默认 0.10 s）。
     if (!feedback_fresh()) {
       reason = "joint feedback is missing or stale";
@@ -1343,6 +1361,9 @@ private:
   std::string target_topic_;
   bool allow_hardware_output_{false};
   bool hardware_enabled_{false};
+  bool physical_master_ready_{false};
+  rclcpp::Time last_physical_master_ready_{0, 0, RCL_ROS_TIME};
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr physical_master_subscription_;
   bool canfd_follow_{false};
   bool require_enable_feedback_{true};
   bool require_error_feedback_{true};

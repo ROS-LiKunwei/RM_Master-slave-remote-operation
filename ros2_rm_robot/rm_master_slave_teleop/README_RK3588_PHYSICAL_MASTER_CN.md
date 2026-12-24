@@ -1,0 +1,193 @@
+# RK3588 六轴实机主从遥操作
+
+这套入口使用 C++ 主臂适配器、带工具力反馈、从臂桥和录包报告工具。部署目录为 `/home/cat/rm_ws`。驱动、工具补偿和桥沿用现有 RML63-6FB 配置。运行中的接触阶段、15/8 N 导纳回撤和原有保护由从臂桥处理。
+
+## 准备主臂参数和模型
+
+在板卡上生成现场参数文件。实际参数由地面端控制器的六轴反馈、位置控制器顺序和机械行程确定。
+
+```bash
+cd /home/cat/rm_ws
+source install/setup.bash
+TELEOP_SHARE="$(ros2 pkg prefix --share rm_master_slave_teleop)"
+MASTER_MODEL_SHARE="$(ros2 pkg prefix --share rm_ground_master_description)"
+MASTER_CONFIG="$PWD/.deployment/rml63_physical_master_site.yaml"
+test -e "$MASTER_CONFIG" || cp "$TELEOP_SHARE/config/rml63_iii_physical_master.yaml" "$MASTER_CONFIG"
+printf 'master_urdf: %s\nmaster_srdf: %s\n' \
+  "$MASTER_MODEL_SHARE/urdf/ground_master.urdf" "$MASTER_MODEL_SHARE/config/ground_master.srdf"
+nano "$MASTER_CONFIG"
+```
+
+填写 `master_urdf`、`master_srdf` 和规划组。使用地面主臂实际装配的碰撞几何，确保板卡能解析 URDF 的 mesh 路径。对照地面端确认 `master_joint_names`、`master_command_joint_order`、每轴方向和比例、零位偏移以及安全行程。`master_joint_gains`、`master_joint_offsets_rad`、`master_lower_limits_rad` 和 `master_upper_limits_rad` 均按从臂 J1 到 J6 的对应顺序填写。位置命令数组独立按 `master_command_joint_order` 排列。
+
+模型、网格或关键参数缺失时，主臂节点拒绝启动。主臂自碰撞检查覆盖实际反馈、同步前检查和同步过程中的采样路径。从臂检查沿用 RML63 模型和 SRDF。工作台、机架和未录入模型的工具需要另行建模才能纳入碰撞判断。
+
+## 终端 A · 从臂驱动
+
+```bash
+cd /home/cat/rm_ws
+source install/setup.bash
+TELEOP_SHARE="$(ros2 pkg prefix --share rm_master_slave_teleop)"
+
+ros2 launch rm_driver rm_driver.launch.py \
+  arm_type:=63_iii-6fb \
+  driver_config:="$TELEOP_SHARE/config/rml63_iii_driver_rk3588.yaml"
+```
+
+确认识别 RML63III-6FB，UDP 配置为 `192.168.0.200:8089`、5 ms、坐标模式 2。
+
+## 终端 C · 从臂桥和 TF
+
+先启动 C，让从臂的 TF 就绪，再执行 B。此时桥启动后仍锁定硬件输出。
+
+```bash
+cd /home/cat/rm_ws
+source install/setup.bash
+TELEOP_SHARE="$(ros2 pkg prefix --share rm_master_slave_teleop)"
+BRIDGE_CONFIG="$TELEOP_SHARE/config/rml63_iii_admittance_15_8.yaml"
+
+test -r "$BRIDGE_CONFIG" && ros2 launch rm_master_slave_teleop rm65_master_slave.launch.py \
+  robot_model:=rml63_iii_6fb \
+  output_mode:=canfd_stream \
+  bridge_config:="$BRIDGE_CONFIG" \
+  start_master:=false \
+  start_rviz:=false \
+  start_feedback_model:=true \
+  require_physical_master_ready:=true \
+  canfd_abg_enabled:=false \
+  allow_hardware_output:=true
+```
+
+从检查终端确认 `timeout 4s ros2 run tf2_ros tf2_echo base_link link6` 连续更新。
+
+## 终端 B · 已辨识工具测力
+
+```bash
+cd /home/cat/rm_ws
+source install/setup.bash
+
+ros2 run rm_master_slave_teleop rm_tool_wrench --ros-args \
+  -p payload_file:=/home/cat/rm_ws/.deployment/rml63_tool_payload.json \
+  -p 'sensor_xyz_m:=[0.0, 0.0, 0.0]'
+```
+
+使用本轮通过验证的工具负载。力分量沿 `link6` 轴发布。零平移时力矩参考点仍是传感器测量原点。退出旧的 Python 力反馈节点后，再启动本入口。
+
+## 终端 D · 六轴主臂节点
+
+停止地面控制器自测，核对位置命令话题的发布者和订阅者。控制器应接收完整六轴数组。若地面端停用自测后仍保留发布端点，可在现场 YAML 设置 `allow_motor_can_self_test_publisher: true`。此时只额外允许 `/motor_can_node` 的一个发布端点，且唯一订阅者必须是同一个节点。对齐期间地面端自测保持停用。
+
+```bash
+cd /home/cat/rm_ws
+source install/setup.bash
+
+ros2 run rm_master_slave_teleop rm_physical_master --ros-args \
+  --params-file /home/cat/rm_ws/.deployment/rml63_physical_master_site.yaml \
+  -p sync_only:=false
+```
+
+## 终端 E · 只读验收
+
+```bash
+cd /home/cat/rm_ws
+source install/setup.bash
+
+ros2 topic info -v /rm_driver/movej_canfd_cmd
+ros2 topic info -v /master_position_controller/commands
+timeout 5s ros2 topic echo --once /master/joint_states sensor_msgs/msg/JointState
+timeout 5s ros2 topic echo --once /rm_driver/udp_arm_coordinate std_msgs/msg/UInt16
+timeout 5s ros2 topic echo --once /rm_driver/udp_rm_err rm_ros_interfaces/msg/Rmerr
+timeout 5s ros2 topic echo --once /rm_contact_force/status diagnostic_msgs/msg/DiagnosticArray
+timeout 5s ros2 topic echo --once --qos-durability transient_local --qos-depth 1 \
+  /rm_teleop/hardware_enabled std_msgs/msg/Bool
+for p in require_physical_master_ready canfd_contact_admittance_enabled \
+         canfd_contact_limit_n canfd_contact_admittance_release_n \
+         canfd_contact_braking_distance_m
+do
+  ros2 param get /rm_teleop_bridge "$p"
+done
+```
+
+确认从臂硬件输出 `false`、六轴反馈完整、CANFD 命令只有桥发布且只有从臂驱动订阅、坐标模式为 2、错误码为空或全零、力反馈为 `link6` 且无接触时诊断为 `free`、`compensation_validated=True`。依次检查两个布尔参数为 `True`，其它三个数值为 `15.0 / 8.0 / 0.05`。
+
+## 录包终端
+
+录包时保持地面位置控制器和从臂驱动各自是对应运动指令话题的唯一订阅者。跟踪分析使用主臂目标、Ruckig 参考及实测关节角。
+
+```bash
+cd /home/cat/rm_ws
+source install/setup.bash
+mkdir -p recordings
+RUN="$(mktemp -d "$PWD/recordings/rk3588_6axis_$(date +%Y%m%d_%H%M%S)_XXXXXX")"
+
+cat > "$RUN/qos.yaml" <<'YAML'
+/rm_teleop/hardware_enabled:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: transient_local
+/rm_teleop/physical_master/ready:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: transient_local
+YAML
+
+printf '录包目录 %s\n' "$RUN/bag"
+ros2 bag record -s sqlite3 -o "$RUN/bag" --qos-profile-overrides-path "$RUN/qos.yaml" \
+  /master/joint_states \
+  /rm_teleop/master/target /rm_teleop/canfd_reference_state /joint_states \
+  /rm_teleop/physical_master/status /rm_teleop/physical_master/ready \
+  /rm_teleop/status /rm_teleop/hardware_enabled \
+  /rm_contact_force/filtered_wrench /rm_contact_force/status /rm_driver/udp_six_force \
+  /rm_driver/udp_rm_err /rm_driver/move_stop_cmd /tf /tf_static /rosout
+```
+
+## 终端 E · 对齐、跟随与停止
+
+下面的同步服务会转动地面端主臂。现场确认机臂固定、动力桨禁用、两侧运动空间清空、急停可用后，等录包终端显示 `Recording...`。
+
+```bash
+ros2 service call /rm_teleop/set_physical_master_enabled \
+  std_srvs/srv/SetBool '{data: true}'
+
+timeout 5s ros2 topic echo --once --qos-durability transient_local --qos-depth 1 \
+  /rm_teleop/physical_master/status std_msgs/msg/String
+```
+
+等待 D 打印 `Master synchronized; publishing slave targets`。按地面端已验证流程进入可回驱状态。在从臂锁定时检查六轴映射，最后回到对齐位，确认目标与实测一致，再使能从臂。
+
+只做对齐测试时，在 D 改用 `-p sync_only:=true`，并在 C 使用 `allow_hardware_output:=false`。对齐完成后状态显示 `Master synchronized (alignment only); slave remains locked`，该次测试到此结束。对齐距离由主臂 URDF 限位、现场行程和自碰撞检查约束，最小 snap 仍使用现有同步速度上限。
+
+```bash
+timeout 5s ros2 topic echo --once /rm_teleop/master/target sensor_msgs/msg/JointState
+timeout 5s ros2 topic echo --once /joint_states sensor_msgs/msg/JointState
+
+ros2 service call /rm_teleop/set_hardware_enabled \
+  std_srvs/srv/SetBool '{data: true}'
+
+timeout 5s ros2 topic echo --once --qos-durability transient_local --qos-depth 1 \
+  /rm_teleop/hardware_enabled std_msgs/msg/Bool
+```
+
+先在自由空间逐轴小幅验证，随后按现场台架计划验证接触。记录 5 N 接触确认、8 N 受限推进、超过 15 N 的导纳回撤和低于 8 N 后的跟踪恢复。出现 `SAFETY TRIP` 时先保留录包，查明原因后重新对齐。
+
+结束时先锁从臂，再关主臂映射：
+
+```bash
+ros2 service call /rm_teleop/set_hardware_enabled \
+  std_srvs/srv/SetBool '{data: false}'
+ros2 service call /rm_teleop/set_physical_master_enabled \
+  std_srvs/srv/SetBool '{data: false}'
+```
+
+然后在录包终端按 Ctrl+C，并在同一个终端生成图：
+
+```bash
+ros2 bag info "$RUN/bag"
+ros2 run rm_master_slave_teleop rm_teleop_bag_report \
+  "$RUN/bag" "$RUN/report" --enabled-only
+ls -lh "$RUN/report"
+```
+
+报告目录包括六轴跟踪图 `tracking_comparison.svg`、力和事件图 `contact_force_timeline.svg` 及 CSV。

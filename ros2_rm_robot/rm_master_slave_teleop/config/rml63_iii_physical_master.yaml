@@ -1,0 +1,27 @@
+rm_physical_master:
+  ros__parameters:
+    master_sync_speed_rad_s: 0.10
+    # Allow the idle /motor_can_node self-test publisher only when it also receives commands.
+    allow_motor_can_self_test_publisher: false
+    master_collision_group: master_arm
+    # Absolute paths to the installed, validated ground-arm models.
+    # master_urdf:
+    # master_srdf:
+
+    # Ordered by corresponding slave axis, joint1 through joint6.
+    # Verify these names against /master/joint_states on the ground controller.
+    master_joint_names: [link1_joint, link2_joint, link3_joint, link4_joint, link5_joint, link6_joint]
+
+    # Required site calibration. Enter six values for each parameter.
+    # Command order is the ground controller's Float64MultiArray slot order.
+    # master_command_joint_order:
+    # For each slave axis: slave_angle = gain * master_angle + offset.
+    # master_joint_gains:
+    # master_joint_offsets_rad:
+    # master_lower_limits_rad:
+    # master_upper_limits_rad:
+
+    # From the RML63 III bridge profile, reserving its 0.03 rad joint margin.
+    # Keep the previously tested board-side J6 interval.
+    slave_lower_limits_rad: [-3.076, -3.076, -3.076, -3.076, -3.076, -3.14]
+    slave_upper_limits_rad: [3.076, 3.076, 2.5007, 3.076, 3.076, 3.14]

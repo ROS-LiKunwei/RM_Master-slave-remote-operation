@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>rm_ground_master_description</name>
+  <version>0.0.1</version>
+  <description>Ground master arm geometry for offline collision checking.</description>
+  <maintainer email="likunwei@example.com">likunwei</maintainer>
+  <license>Unspecified</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>
