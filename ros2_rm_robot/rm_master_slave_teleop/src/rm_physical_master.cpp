@@ -63,6 +63,9 @@ public:
     speed_ = declare_parameter<double>("master_sync_speed_rad_s", 0.10);
     allow_motor_self_test_ = declare_parameter<bool>(
       "allow_motor_can_self_test_publisher", false);
+    allow_command_recorder_ = declare_parameter<bool>(
+      "allow_master_command_recorder", false,
+      rcl_interfaces::msg::ParameterDescriptor().set__read_only(true));
     sync_only_ = declare_parameter<bool>(
       "sync_only", false, rcl_interfaces::msg::ParameterDescriptor().set__read_only(true));
     if (!std::isfinite(speed_) || speed_ <= 0.0) {
@@ -248,10 +251,27 @@ private:
 
   bool command_ready() const
   {
-    if (command_->get_subscription_count() != 1) {
+    const auto topic = command_->get_topic_name();
+    const auto subscribers = get_subscriptions_info_by_topic(topic);
+    const auto motor_can = [](const auto & endpoint) {
+        return endpoint.node_namespace() == "/" && endpoint.node_name() == "motor_can_node";
+      };
+    const auto recorder = [](const auto & endpoint) {
+        return endpoint.node_namespace() == "/" && endpoint.node_name() == "rosbag2_recorder";
+      };
+    if (subscribers.empty() || subscribers.size() != command_->get_subscription_count()) {
       return false;
     }
-    const auto topic = command_->get_topic_name();
+    if (subscribers.size() == 1 && recorder(subscribers.front())) {
+      return false;
+    }
+    if (subscribers.size() > 1 &&
+      !(allow_command_recorder_ && subscribers.size() == 2 &&
+      std::count_if(subscribers.begin(), subscribers.end(), motor_can) == 1 &&
+      std::count_if(subscribers.begin(), subscribers.end(), recorder) == 1))
+    {
+      return false;
+    }
     const auto publishers = get_publishers_info_by_topic(topic);
     const auto own = [this](const auto & endpoint) {
         return endpoint.node_name() == get_name() && endpoint.node_namespace() == get_namespace();
@@ -262,16 +282,9 @@ private:
     if (publishers.size() == 1) {
       return true;
     }
-    const auto motor_can = [](const auto & endpoint) {
-        return endpoint.node_namespace() == "/" && endpoint.node_name() == "motor_can_node";
-      };
-    if (!allow_motor_self_test_ || publishers.size() != 2 ||
-      std::count_if(publishers.begin(), publishers.end(), motor_can) != 1)
-    {
-      return false;
-    }
-    const auto subscribers = get_subscriptions_info_by_topic(topic);
-    return subscribers.size() == 1 && motor_can(subscribers.front());
+    return allow_motor_self_test_ && publishers.size() == 2 &&
+           std::count_if(publishers.begin(), publishers.end(), motor_can) == 1 &&
+           std::count_if(subscribers.begin(), subscribers.end(), motor_can) == 1;
   }
 
   void set_status(const std::string & text)
@@ -419,6 +432,7 @@ private:
   Limits master_limits_, slave_limits_;
   bool master_valid_{false}, slave_valid_{false};
   bool allow_motor_self_test_{false};
+  bool allow_command_recorder_{false};
   bool sync_only_{false};
   Clock::time_point master_time_, slave_time_;
   double speed_;

@@ -58,6 +58,8 @@ test -r "$BRIDGE_CONFIG" && ros2 launch rm_master_slave_teleop rm65_master_slave
   allow_hardware_output:=true
 ```
 
+使用新阈值时，将 `BRIDGE_CONFIG` 改为 `$TELEOP_SHARE/config/rml63_iii_admittance_50_8.yaml`。该配置的接触确认、释放、受限推进、导纳后撤和停止阈值依次为 10 N、3 N、20 N、50 N 和 200 N / 7 N·m。导纳退出阈值和期望力均为 8 N。
+
 从检查终端确认 `timeout 4s ros2 run tf2_ros tf2_echo base_link link6` 连续更新。
 
 ## 终端 B · 已辨识工具测力
@@ -112,7 +114,7 @@ done
 
 ## 录包终端
 
-录包时保持地面位置控制器和从臂驱动各自是对应运动指令话题的唯一订阅者。跟踪分析使用主臂目标、Ruckig 参考及实测关节角。
+录制主臂位置指令时，在现场 YAML 设置 `allow_master_command_recorder: true`，并使用默认名称 `/rosbag2_recorder` 启动唯一一份录包。同一话题上仍需保留 `/motor_can_node` 控制订阅。从臂 CANFD 指令话题不加入录包，跟踪分析使用主臂目标、Ruckig 参考及实测关节角。
 
 ```bash
 cd /home/cat/rm_ws
@@ -135,7 +137,7 @@ YAML
 
 printf '录包目录 %s\n' "$RUN/bag"
 ros2 bag record -s sqlite3 -o "$RUN/bag" --qos-profile-overrides-path "$RUN/qos.yaml" \
-  /master/joint_states \
+  /master/joint_states /master_position_controller/commands \
   /rm_teleop/master/target /rm_teleop/canfd_reference_state /joint_states \
   /rm_teleop/physical_master/status /rm_teleop/physical_master/ready \
   /rm_teleop/status /rm_teleop/hardware_enabled \

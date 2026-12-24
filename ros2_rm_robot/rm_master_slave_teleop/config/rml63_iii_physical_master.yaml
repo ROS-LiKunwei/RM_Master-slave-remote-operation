@@ -3,6 +3,8 @@ rm_physical_master:
     master_sync_speed_rad_s: 0.10
     # Allow the idle /motor_can_node self-test publisher only when it also receives commands.
     allow_motor_can_self_test_publisher: false
+    # Permit one passive /rosbag2_recorder beside the ground controller.
+    allow_master_command_recorder: false
     master_collision_group: master_arm
     # Absolute paths to the installed, validated ground-arm models.
     # master_urdf:
