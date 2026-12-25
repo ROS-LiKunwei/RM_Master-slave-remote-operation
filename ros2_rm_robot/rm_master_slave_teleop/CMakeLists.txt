@@ -58,6 +58,11 @@ target_compile_features(rm_physical_master PRIVATE cxx_std_17)
 target_link_libraries(rm_physical_master teleop_core)
 ament_target_dependencies(rm_physical_master moveit_core rclcpp sensor_msgs srdfdom std_msgs std_srvs urdf)
 
+add_executable(rm_wait_for_slave_feedback src/rm_wait_for_slave_feedback.cpp)
+target_compile_features(rm_wait_for_slave_feedback PRIVATE cxx_std_17)
+target_link_libraries(rm_wait_for_slave_feedback teleop_core)
+ament_target_dependencies(rm_wait_for_slave_feedback rclcpp rm_ros_interfaces sensor_msgs std_msgs tf2_ros)
+
 add_executable(rm_tool_wrench src/rm_tool_wrench.cpp)
 target_compile_features(rm_tool_wrench PRIVATE cxx_std_17)
 target_link_libraries(rm_tool_wrench Eigen3::Eigen nlohmann_json::nlohmann_json)
@@ -70,7 +75,7 @@ ament_target_dependencies(rm_teleop_bag_report
   geometry_msgs rcl_interfaces rclcpp rosbag2_cpp sensor_msgs std_msgs trajectory_msgs)
 
 install(TARGETS teleop_core rm_teleop_bridge rm_rviz_joint_master plan_cartesian_validation
-  rm_physical_master rm_tool_wrench rm_teleop_bag_report
+  rm_physical_master rm_wait_for_slave_feedback rm_tool_wrench rm_teleop_bag_report
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION lib/${PROJECT_NAME})

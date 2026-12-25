@@ -1,6 +1,8 @@
 rm_physical_master:
   ros__parameters:
-    master_sync_speed_rad_s: 0.10
+    master_sync_speed_rad_s: 0.30
+    master_sync_acceleration_rad_s2: 2.0
+    master_sync_jerk_rad_s3: 8.0
     # Allow the idle /motor_can_node self-test publisher only when it also receives commands.
     allow_motor_can_self_test_publisher: false
     # Permit one passive /rosbag2_recorder beside the ground controller.

@@ -22,6 +22,18 @@ nano "$MASTER_CONFIG"
 
 模型、网格或关键参数缺失时，主臂节点拒绝启动。主臂自碰撞检查覆盖实际反馈、同步前检查和同步过程中的采样路径。从臂检查沿用 RML63 模型和 SRDF。工作台、机架和未录入模型的工具需要另行建模才能纳入碰撞判断。
 
+## 单一 launch 启动
+
+```bash
+cd /home/cat/rm_ws
+source install/setup.bash
+ros2 launch rm_master_slave_teleop rml63_rk3588_physical_teleop.launch.py
+```
+
+总启动文件默认使用 50/8 N 导纳配置、现场主臂 YAML 和已验证的工具负载。若已有一份从臂驱动，追加 `start_driver:=false`。启动只等待从臂关节反馈、原始测力、TF 和硬件锁定。通过后才启动力补偿和实机主臂节点。随后直接执行下文终端 E 的只读检查、手动录包、对齐和使能。仅对齐时追加 `sync_only:=true allow_hardware_output:=false`。
+
+下面的 A 至 D 用于单独启动和排查各节点。
+
 ## 终端 A · 从臂驱动
 
 ```bash
@@ -110,7 +122,7 @@ do
 done
 ```
 
-确认从臂硬件输出 `false`、六轴反馈完整、CANFD 命令只有桥发布且只有从臂驱动订阅、坐标模式为 2、错误码为空或全零、力反馈为 `link6` 且无接触时诊断为 `free`、`compensation_validated=True`。依次检查两个布尔参数为 `True`，其它三个数值为 `15.0 / 8.0 / 0.05`。
+确认从臂硬件输出 `false`、六轴反馈完整、CANFD 命令只有桥发布且只有从臂驱动订阅、坐标模式为 2、错误码为空或全零、力反馈为 `link6` 且无接触时诊断为 `free`、`compensation_validated=True`。两个布尔参数应为 `True`。总启动文件的默认配置下，三个数值依次为 `50.0 / 8.0 / 0.05`。终端 B 的独立启动示例如果使用 15/8 N 配置，第一个数值为 `15.0`。
 
 ## 录包终端
 
@@ -157,9 +169,11 @@ timeout 5s ros2 topic echo --once --qos-durability transient_local --qos-depth 1
   /rm_teleop/physical_master/status std_msgs/msg/String
 ```
 
-等待 D 打印 `Master synchronized; publishing slave targets`。按地面端已验证流程进入可回驱状态。在从臂锁定时检查六轴映射，最后回到对齐位，确认目标与实测一致，再使能从臂。
+等待主臂节点打印 `Master synchronized; publishing slave targets`。按地面端已验证流程进入可回驱状态。在从臂锁定时检查六轴映射，最后回到对齐位，确认目标与实测一致，再使能从臂。
 
-只做对齐测试时，在 D 改用 `-p sync_only:=true`，并在 C 使用 `allow_hardware_output:=false`。对齐完成后状态显示 `Master synchronized (alignment only); slave remains locked`，该次测试到此结束。对齐距离由主臂 URDF 限位、现场行程和自碰撞检查约束，最小 snap 仍使用现有同步速度上限。
+只做对齐测试时，在 D 改用 `-p sync_only:=true`，并在 C 使用 `allow_hardware_output:=false`。对齐完成后状态显示 `Master synchronized (alignment only); slave remains locked`，该次测试到此结束。对齐距离由主臂 URDF 限位、现场行程和自碰撞检查约束。
+
+对齐轨迹以 200 Hz 下发。六轴最小 snap 轨迹共用时长，同时满足各关节的峰值速度、加速度和 jerk 限制。在现场 YAML 中可配置 `master_sync_speed_rad_s`（默认 0.30）、`master_sync_acceleration_rad_s2`（默认 2.0）、`master_sync_jerk_rad_s3`（默认 8.0）。参数在节点启动时读取。
 
 ```bash
 timeout 5s ros2 topic echo --once /rm_teleop/master/target sensor_msgs/msg/JointState
@@ -172,7 +186,7 @@ timeout 5s ros2 topic echo --once --qos-durability transient_local --qos-depth 1
   /rm_teleop/hardware_enabled std_msgs/msg/Bool
 ```
 
-先在自由空间逐轴小幅验证，随后按现场台架计划验证接触。记录 5 N 接触确认、8 N 受限推进、超过 15 N 的导纳回撤和低于 8 N 后的跟踪恢复。出现 `SAFETY TRIP` 时先保留录包，查明原因后重新对齐。
+先在自由空间逐轴小幅验证，随后按现场台架计划验证接触。使用 50/8 N 配置时，按 10 N 接触确认、3 N 接触释放、20 N 受限推进、50 N 导纳回撤和 8 N 导纳退出核对录包。使用 15/8 N 配置时按其 YAML 核对。出现 `SAFETY TRIP` 时先保留录包，查明原因后重新对齐。
 
 结束时先锁从臂，再关主臂映射：
 

@@ -2,7 +2,6 @@
 #include <chrono>
 #include <cmath>
 #include <fstream>
-#include <limits>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -60,7 +59,11 @@ public:
     master_limits_.upper = values("master_upper_limits_rad");
     slave_limits_.lower = values("slave_lower_limits_rad");
     slave_limits_.upper = values("slave_upper_limits_rad");
-    speed_ = declare_parameter<double>("master_sync_speed_rad_s", 0.10);
+    const auto startup_only = rcl_interfaces::msg::ParameterDescriptor().set__read_only(true);
+    speed_ = declare_parameter<double>("master_sync_speed_rad_s", 0.30, startup_only);
+    acceleration_ = declare_parameter<double>(
+      "master_sync_acceleration_rad_s2", 2.0, startup_only);
+    jerk_ = declare_parameter<double>("master_sync_jerk_rad_s3", 8.0, startup_only);
     allow_motor_self_test_ = declare_parameter<bool>(
       "allow_motor_can_self_test_publisher", false);
     allow_command_recorder_ = declare_parameter<bool>(
@@ -68,8 +71,10 @@ public:
       rcl_interfaces::msg::ParameterDescriptor().set__read_only(true));
     sync_only_ = declare_parameter<bool>(
       "sync_only", false, rcl_interfaces::msg::ParameterDescriptor().set__read_only(true));
-    if (!std::isfinite(speed_) || speed_ <= 0.0) {
-      throw std::runtime_error("master synchronization speed must be positive");
+    for (double limit : {speed_, acceleration_, jerk_}) {
+      if (!std::isfinite(limit) || limit <= 0.0) {
+        throw std::runtime_error("master synchronization limits must be finite and positive");
+      }
     }
     for (std::size_t i = 0; i < kJointCount; ++i) {
       if (gains_[i] == 0.0 || master_limits_.lower[i] >= master_limits_.upper[i] ||
@@ -347,7 +352,16 @@ private:
       response.message = "master alignment outside bounds or in self collision";
       return;
     }
-    const double duration = std::max(0.005, 2.1875 * max_abs_error(master_, goal) / speed_);
+    const double travel = max_abs_error(master_, goal);
+    // Exact peak derivatives of the normalized blend in synchronize().
+    constexpr double peak_velocity = 2.1875;
+    const double peak_acceleration = 16.8 / std::sqrt(5.0);
+    constexpr double peak_jerk = 52.5;
+    const double duration = std::max({
+      0.005,
+      peak_velocity * travel / speed_,
+      std::sqrt(peak_acceleration * travel / acceleration_),
+      std::cbrt(peak_jerk * travel / jerk_)});
     if (!std::isfinite(duration)) {
       response.message = "invalid alignment duration";
       return;
@@ -435,7 +449,7 @@ private:
   bool allow_command_recorder_{false};
   bool sync_only_{false};
   Clock::time_point master_time_, slave_time_;
-  double speed_;
+  double speed_, acceleration_, jerk_;
   std::optional<bool> hardware_;
   std::optional<Anchor> anchor_;
   std::optional<Alignment> alignment_;
