@@ -190,8 +190,8 @@ def _launch_nodes(context):
 def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument(
-            "robot_model", default_value="rm65",
-            choices=["rm65", "rml63_iii_6fb"],
+            "robot_model", default_value="rml63_iii_6fb",
+            choices=["rml63_iii_6fb"],
             description="Robot geometry and bridge joint limits.",
         ),
         DeclareLaunchArgument(

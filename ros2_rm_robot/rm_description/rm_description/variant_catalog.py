@@ -30,134 +30,20 @@ class DescriptionModel:
 
 # Each complete arm_type selects its model file and fixed xacro inputs.
 DESCRIPTION_MODELS: Dict[str, DescriptionModel] = {
-    "63": DescriptionModel("rml_63.urdf", "rm_63.rviz"),
-    "63-6f": DescriptionModel(
-        "rml_63.urdf.xacro", "rm_63.rviz", (("link6_type", "Link6_6f"),)
-    ),
-    "63-6fb": DescriptionModel(
-        "rml_63.urdf.xacro", "rm_63.rviz", (("link6_type", "Link6_6fb"),)
-    ),
-    "63_iii": DescriptionModel(
-        "rml_63.urdf.xacro",
-        "rm_63.rviz",
-        (("link6_type", "Link6"), ("base_type", "base_link_III")),
-    ),
     "63_iii-6fb": DescriptionModel(
         "rml_63.urdf.xacro",
         "rm_63.rviz",
         (("link6_type", "Link6_6fb"), ("base_type", "base_link_III")),
     ),
-    "65": DescriptionModel("rm_65.urdf", "rm_65.rviz"),
-    "65-6f": DescriptionModel(
-        "rm_65.urdf.xacro", "rm_65.rviz", (("link6_type", "Link6_6f"),)
-    ),
-    "65-6fb": DescriptionModel(
-        "rm_65.urdf.xacro", "rm_65.rviz", (("link6_type", "Link6_6fb"),)
-    ),
-    "75": DescriptionModel("rm_75.urdf", "rm_75.rviz"),
-    "75-6f": DescriptionModel(
-        "rm_75.urdf.xacro", "rm_75.rviz", (("link7_type", "Link7_6f"),)
-    ),
-    "75-6fb": DescriptionModel(
-        "rm_75.urdf.xacro", "rm_75.rviz", (("link7_type", "Link7_6fb"),)
-    ),
-    "eco62": DescriptionModel(
-        "rm_eco62.urdf.xacro", "rm_eco62.rviz"
-    ),
-    "eco63": DescriptionModel("rm_eco63.urdf", "rm_eco63.rviz"),
-    "eco63-6fb": DescriptionModel(
-        "rm_eco63.urdf.xacro", "rm_eco63.rviz", (("link6_type", "Link6_6fb"),)
-    ),
-    "eco65": DescriptionModel("rm_eco65.urdf", "rm_eco65.rviz"),
-    "eco65-6f": DescriptionModel(
-        "rm_eco65.urdf.xacro", "rm_eco65.rviz", (("link6_type", "Link6_6f"),)
-    ),
-    "eco65-6fb": DescriptionModel(
-        "rm_eco65.urdf.xacro", "rm_eco65.rviz", (("link6_type", "Link6_6fb"),)
-    ),
-    "gen72": DescriptionModel("rm_gen72.urdf", "rm_gen72.rviz"),
-    "gen72_ii": DescriptionModel(
-        "rm_gen72_II.urdf", "rm_gen72.rviz"
-    ),
-    "rx75-6fb": DescriptionModel(
-        "rm_rx75-6fb.urdf.xacro", "rm_rx75.rviz", dual_arm=True
-    ),
-    "rx75-6fb-v": DescriptionModel(
-        "rm_rx75-6fb_v.urdf.xacro", "rm_rx75.rviz", dual_arm=True
-    ),
 }
 
-DAE_ARM_TYPES = ("65", "75", "eco62", "eco63", "eco65", "rx75")
-MODEL_FORMATS = ("auto", "dae", "stl")
-DAE_MODELS = {
-    arm_type: DescriptionModel(
-        "imported/" + arm_type.replace("-", "_")
-        + ("_standard" if "-" not in arm_type else "") + ".urdf.xacro",
-        spec.rviz_file,
-        dual_arm=spec.dual_arm,
-    )
-    for arm_type, spec in DESCRIPTION_MODELS.items()
-    if arm_type.split("-")[0] in DAE_ARM_TYPES
-}
-
-
-# The complete compatibility surface.  Tests keep this list synchronized with
-# the catalog and with the actual wrapper files.
-LEGACY_DISPLAY_LAUNCHES: Dict[str, str] = {
-    "rm_63_display.launch.py": "63",
-    "rm_63_6f_display.launch.py": "63-6f",
-    "rm_63_6fb_display.launch.py": "63-6fb",
-    "rm_63_III_display.launch.py": "63_iii",
-    "rm_63_III_6fb_display.launch.py": "63_iii-6fb",
-    "rm_65_display.launch.py": "65",
-    "rm_65_6f_display.launch.py": "65-6f",
-    "rm_65_6fb_display.launch.py": "65-6fb",
-    "rm_75_display.launch.py": "75",
-    "rm_75_6f_display.launch.py": "75-6f",
-    "rm_75_6fb_display.launch.py": "75-6fb",
-    "rm_eco62_display.launch.py": "eco62",
-    "rm_eco63_display.launch.py": "eco63",
-    "rm_eco63_6fb_display.launch.py": "eco63-6fb",
-    "rm_eco65_display.launch.py": "eco65",
-    "rm_eco65_6f_display.launch.py": "eco65-6f",
-    "rm_eco65_6fb_display.launch.py": "eco65-6fb",
-    "rm_gen72_display.launch.py": "gen72",
-    "rm_gen72_II_display.launch.py": "gen72_ii",
-    "rm_rx75_6fb_display.launch.py": "rx75-6fb",
-    "rm_rx75_6fb_v_display.launch.py": "rx75-6fb-v",
-}
-
+MODEL_FORMATS = ("auto", "stl")
+DAE_MODELS = {}
 _ARM_TYPE_ALIASES = {
-    '63': '63',
-    'rm63': '63',
-    'rml63': '63',
-    '63iii': '63_iii',
-    'rm63iii': '63_iii',
-    'rml63iii': '63_iii',
-    '65': '65',
-    'rm65': '65',
-    '75': '75',
-    'rm75': '75',
-    'eco62': 'eco62',
-    'rmeco62': 'eco62',
-    'eco63': 'eco63',
-    'rmeco63': 'eco63',
-    'eco65': 'eco65',
-    'rmeco65': 'eco65',
-    'gen72': 'gen72',
-    'rmgen72': 'gen72',
-    'gen72ii': 'gen72_ii',
-    'rmgen72ii': 'gen72_ii',
-    'rx75': 'rx75',
-    'rmrx75': 'rx75',
+    "63iii6fb": "63_iii-6fb",
+    "rml63iii6fb": "63_iii-6fb",
+    "rm63iii6fb": "63_iii-6fb",
 }
-
-_ARM_TYPE_ALIASES.update({
-    alias + arm_type[len(family):].replace("-", ""): arm_type
-    for alias, family in _ARM_TYPE_ALIASES.items()
-    for arm_type in DESCRIPTION_MODELS
-    if arm_type == family or arm_type.startswith(family + "-")
-})
 
 
 def normalize_arm_type(arm_type: str, controller_version: int = 3) -> str:
