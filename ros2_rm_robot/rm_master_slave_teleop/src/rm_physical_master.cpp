@@ -55,6 +55,7 @@ public:
     }
     gains_ = values("master_joint_gains");
     offsets_ = values("master_joint_offsets_rad");
+    model_offsets_ = values("master_model_joint_offsets_rad", std::vector<double>(kJointCount, 0.0));
     master_limits_.lower = values("master_lower_limits_rad");
     master_limits_.upper = values("master_upper_limits_rad");
     slave_limits_.lower = values("slave_lower_limits_rad");
@@ -155,9 +156,9 @@ private:
     return result;
   }
 
-  JointVector values(const std::string & parameter)
+  JointVector values(const std::string & parameter, const std::vector<double> & defaults = {})
   {
-    const auto input = declare_parameter(parameter, std::vector<double>{});
+    const auto input = declare_parameter(parameter, defaults);
     if (input.size() != kJointCount ||
       !std::all_of(input.begin(), input.end(), [](double value) {return std::isfinite(value);}))
     {
@@ -209,9 +210,14 @@ private:
 
   bool collision_free(const JointVector & q)
   {
+    // Commands and site limits use ROS angles. Only MoveIt receives URDF angles.
+    JointVector model_q;
+    for (std::size_t i = 0; i < kJointCount; ++i) {
+      model_q[i] = q[i] + model_offsets_[i];
+    }
     state_->setVariablePositions(
       std::vector<std::string>(master_names_.begin(), master_names_.end()),
-      std::vector<double>(q.begin(), q.end()));
+      std::vector<double>(model_q.begin(), model_q.end()));
     state_->update();
     collision_detection::CollisionRequest request;
     collision_detection::CollisionResult result;
@@ -442,7 +448,7 @@ private:
 
   JointNames master_names_, slave_names_;
   std::array<std::size_t, kJointCount> command_indices_{};
-  JointVector gains_{}, offsets_{}, master_{}, slave_{};
+  JointVector gains_{}, offsets_{}, model_offsets_{}, master_{}, slave_{};
   Limits master_limits_, slave_limits_;
   bool master_valid_{false}, slave_valid_{false};
   bool allow_motor_self_test_{false};

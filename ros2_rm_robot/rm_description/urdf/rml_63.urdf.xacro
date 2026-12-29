@@ -202,4 +202,25 @@
     <axis xyz="0 0 1"/>
     <limit effort="10" lower="-6.28" upper="6.28" velocity="3.14"/>
   </joint>
+  <link name="tool0">
+    <visual>
+      <geometry>
+        <mesh filename="package://rm_description/meshes/rm_63_III_arm/tool0.stl"/>
+      </geometry>
+      <material name="tool_gray">
+        <color rgba="0.48 0.50 0.54 1"/>
+      </material>
+    </visual>
+    <collision>
+      <geometry>
+        <mesh filename="package://rm_description/meshes/rm_63_III_arm/tool0.stl"/>
+      </geometry>
+    </collision>
+  </link>
+  <joint name="tool0_joint" type="fixed">
+    <!-- The tool mesh is in meters with its mounting face at Z=0. -->
+    <origin rpy="0 0 0" xyz="0 0 0"/>
+    <parent link="link6"/>
+    <child link="tool0"/>
+  </joint>
 </robot>

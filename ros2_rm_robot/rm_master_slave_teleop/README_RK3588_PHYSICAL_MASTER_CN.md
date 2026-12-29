@@ -22,6 +22,10 @@ nano "$MASTER_CONFIG"
 
 模型、网格或关键参数缺失时，主臂节点拒绝启动。主臂自碰撞检查覆盖实际反馈、同步前检查和同步过程中的采样路径。从臂检查沿用 RML63 模型和 SRDF。工作台、机架和未录入模型的工具需要另行建模才能纳入碰撞判断。
 
+`master_model_joint_offsets_rad` 用于将主臂 ROS 角度换算为 URDF 角度。六轴正方向一致时，模型角度等于 ROS 角度加这个零偏。它只作用于主臂碰撞检查和 URDF 限位。`master_joint_offsets_rad` 仍用于主从对齐。`master_lower_limits_rad` 和 `master_upper_limits_rad` 使用电机驱动所用的 ROS 角度。
+
+新版倒装主臂的六轴主从映射增益均为 1，映射零偏均为 0。对齐时主臂目标等于从臂当前 ROS 角度。J6 模型校准沿用地面端的 +1.57 rad，按当前 URDF 上限 3.1416 rad，J6 的 ROS 角度大于 1.5716 rad 会被模型限位拒绝。已有现场文件需同步更新，launch 默认读取 `~/rm_ws/.deployment/rml63_physical_master_site.yaml`。
+
 ## 单一 launch 启动
 
 ```bash
