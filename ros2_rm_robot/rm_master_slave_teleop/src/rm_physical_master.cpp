@@ -15,6 +15,7 @@
 #include "std_msgs/msg/float64_multi_array.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "std_srvs/srv/set_bool.hpp"
+#include "std_srvs/srv/trigger.hpp"
 #include "urdf_parser/urdf_parser.h"
 
 namespace rm_master_slave_teleop
@@ -22,6 +23,7 @@ namespace rm_master_slave_teleop
 using namespace std::chrono_literals;
 using Clock = std::chrono::steady_clock;
 using JointState = sensor_msgs::msg::JointState;
+using Trigger = std_srvs::srv::Trigger;
 using SetBool = std_srvs::srv::SetBool;
 using Bool = std_msgs::msg::Bool;
 using Command = std_msgs::msg::Float64MultiArray;
@@ -94,13 +96,45 @@ public:
       "/rm_teleop/physical_master/status", rclcpp::QoS(1).reliable().transient_local());
     ready_ = create_publisher<Bool>(
       "/rm_teleop/physical_master/ready", rclcpp::QoS(1).reliable().transient_local());
+    interlock_pub_ = create_publisher<Bool>(
+      "/rm_teleop/physical_master/fault_latched", rclcpp::QoS(1).reliable().transient_local());
+    publish_interlock();
+    fault_sub_ = create_subscription<Bool>(
+      "/master/fault_latched", rclcpp::QoS(1).reliable(),
+      [this](const Bool & msg) {
+        const auto now = Clock::now();
+        check_gap(now, fault_time_);
+        fault_time_ = now;
+        ground_fault_ = msg.data;
+        if (ground_fault_) latch("ground motor controller fault");
+      });
+    reset_service_ = create_service<Trigger>("/rm_teleop/reset_master_fault",
+      [this](Trigger::Request::SharedPtr, Trigger::Response::SharedPtr res) {
+        if (!latched_) {
+          res->message = "no master interlock latched";
+        } else if (hardware_.value_or(true) || lock_sub_->get_publisher_count() != 1 ||
+                   anchor_ || alignment_) {
+          res->message = "require one locked slave bridge and stopped master";
+        } else if (!healthy_since_ || Clock::now() - *healthy_since_ < 500ms ||
+                   !input_error().empty() || !collision_free(master_)) {
+          res->message = "require 500 ms healthy master, fresh slave and collision clearance";
+        } else {
+          latched_ = false;
+          publish_interlock();
+          stop("master interlock reset; realignment required");
+          res->success = true;
+          res->message = "reset only; realignment and separate hardware enable required";
+        }
+      });
     master_sub_ = create_subscription<JointState>(
-      "/master/joint_states", rclcpp::SensorDataQoS().keep_last(1),
+      "/master/validated_joint_states", rclcpp::SensorDataQoS().keep_last(1),
       [this](const JointState & msg) {
+        check_gap(Clock::now(), master_time_);
         master_valid_ = decode_joint_state(msg, master_names_, master_);
         master_time_ = Clock::now();
-        if (anchor_ && (!master_valid_ || !collision_free(master_))) {
-          stop("master feedback invalid or in self collision");
+        if (!master_valid_ || !finite_and_within_limits(master_, master_limits_) ||
+            ((anchor_ || alignment_) && !collision_free(master_))) {
+          latch("master feedback invalid or in self collision");
         }
       });
     slave_sub_ = create_subscription<JointState>(
@@ -112,7 +146,7 @@ public:
     lock_sub_ = create_subscription<Bool>(
       "/rm_teleop/hardware_enabled", rclcpp::QoS(1).reliable().transient_local(),
       [this](const Bool & msg) {
-        if (hardware_.value_or(false) && !msg.data) {
+        if (!latched_ && hardware_.value_or(false) && !msg.data) {
           stop("slave output locked; alignment required");
         }
         hardware_ = msg.data;
@@ -121,7 +155,19 @@ public:
       "/rm_teleop/set_physical_master_enabled",
       [this](const std::shared_ptr<SetBool::Request> request,
              std::shared_ptr<SetBool::Response> response) {enable(request->data, *response);});
-    sync_timer_ = create_wall_timer(5ms, [this] {synchronize();});
+    sync_timer_ = create_wall_timer(5ms, [this] {
+      const auto now = Clock::now();
+      if ((alignment_ || anchor_) && lock_sub_->get_publisher_count() != 1) {
+        latch("slave bridge missing or duplicated");
+      }
+      if (!master_healthy(now)) {
+        healthy_since_.reset();
+        if (alignment_ || anchor_) latch("master heartbeat or validated feedback lost");
+      } else if (!healthy_since_) {
+        healthy_since_ = now;
+      }
+      synchronize();
+    });
     publish_ready(false);
     set_status(sync_only_ ? "disabled; alignment-only mode; master self-collision guard ready" :
       "disabled; master self-collision guard ready");
@@ -241,13 +287,43 @@ private:
     return true;
   }
 
+  // 与按钮和主从使能独立。发生故障时丢弃对齐锚点，让桥走已有的停机路径。
+  void publish_interlock()
+  {
+    Bool state;
+    state.data = latched_;
+    interlock_pub_->publish(state);
+  }
+
+  void latch(const std::string & reason)
+  {
+    healthy_since_.reset();
+    if (latched_) return;
+    latched_ = true;
+    stop("MASTER FAULT: " + reason + "; manual reset required");
+    publish_interlock();
+  }
+
+  void check_gap(Clock::time_point now, Clock::time_point last)
+  {
+    if (now - last <= 100ms) return;
+    healthy_since_.reset();
+    if (anchor_ || alignment_) latch("master stream interrupted");
+  }
+
+  bool master_healthy(Clock::time_point now) const
+  {
+    return !ground_fault_ && now - fault_time_ <= 100ms &&
+      master_valid_ && now - master_time_ <= 100ms &&
+      finite_and_within_limits(master_, master_limits_) &&
+      master_sub_->get_publisher_count() == 1 && fault_sub_->get_publisher_count() == 1;
+  }
+
   std::string input_error() const
   {
     const auto now = Clock::now();
-    if (!master_valid_ || now - master_time_ > 200ms ||
-      !finite_and_within_limits(master_, master_limits_))
-    {
-      return "master feedback invalid, stale or outside limits";
+    if (!master_healthy(now)) {
+      return "master interlock: check fault heartbeat, validated feedback, limits and publisher counts";
     }
     if (!slave_valid_ || now - slave_time_ > 100ms) {
       return "slave feedback invalid or stale";
@@ -324,9 +400,13 @@ private:
   void enable(bool requested, SetBool::Response & response)
   {
     if (!requested) {
-      stop("physical master disabled");
+      if (!latched_) stop("physical master disabled");
       response.success = true;
       response.message = "physical master disabled";
+      return;
+    }
+    if (latched_) {
+      response.message = "master fault latched; call /rm_teleop/reset_master_fault first";
       return;
     }
     if (anchor_ || alignment_) {
@@ -338,7 +418,7 @@ private:
     if (!response.message.empty()) {
       return;
     }
-    if (!hardware_.has_value() || *hardware_) {
+    if (hardware_.value_or(true) || lock_sub_->get_publisher_count() != 1) {
       response.message = "lock slave output before alignment";
       return;
     }
@@ -387,6 +467,10 @@ private:
     const auto now = Clock::now();
     const double elapsed = std::chrono::duration<double>(now - sync.started).count();
     auto error = input_error();
+    if (!error.empty() && !master_healthy(Clock::now())) {
+      latch("master feedback lost during alignment");
+      return;
+    }
     if (!error.empty() || !hardware_.has_value() || *hardware_ || !command_ready() ||
       max_abs_error(slave_, sync.slave) > kTolerance || elapsed > sync.duration + 3.0)
     {
@@ -432,7 +516,8 @@ private:
     }
     const auto error = input_error();
     if (!error.empty()) {
-      stop(error);
+      if (!master_healthy(Clock::now())) latch(error);
+      else stop(error);
       return;
     }
     JointState target;
@@ -454,7 +539,12 @@ private:
   bool allow_motor_self_test_{false};
   bool allow_command_recorder_{false};
   bool sync_only_{false};
-  Clock::time_point master_time_, slave_time_;
+  bool ground_fault_{true}, latched_{false};
+  Clock::time_point master_time_{}, slave_time_{}, fault_time_{};
+  std::optional<Clock::time_point> healthy_since_;
+  rclcpp::Subscription<Bool>::SharedPtr fault_sub_;
+  rclcpp::Publisher<Bool>::SharedPtr interlock_pub_;
+  rclcpp::Service<Trigger>::SharedPtr reset_service_;
   double speed_, acceleration_, jerk_;
   std::optional<bool> hardware_;
   std::optional<Anchor> anchor_;

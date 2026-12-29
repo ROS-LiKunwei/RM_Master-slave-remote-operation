@@ -1,6 +1,33 @@
 # RK3588 六轴实机主从遥操作
 
-这套入口使用 C++ 主臂适配器、带工具力反馈、从臂桥和录包报告工具。部署目录为 `/home/cat/rm_ws`。驱动、工具补偿和桥沿用现有 RML63-6FB 配置。运行中的接触阶段、15/8 N 导纳回撤和原有保护由从臂桥处理。
+这套入口使用 C++ 主臂适配器、带工具力反馈、从臂桥和录包报告工具。部署目录为 `/home/cat/rm_ws`。驱动、工具补偿和桥沿用现有 RML63-6FB 配置。运行中的接触阶段、导纳回撤和原有保护由从臂桥处理。
+
+## 主臂故障联锁
+
+两端需配套更新。旧地面驱动缺少下面的两个输入时，天空端拒绝对齐。此机制适用于六轴实机入口，桥必须设置 `require_physical_master_ready:=true`。
+
+- `/master/joint_states` 继续记录原始反馈。适配器只订阅 `/master/validated_joint_states`，避免把电机已报告故障时的下落角度映射成从臂目标。
+- `/master/fault_latched` 为 50 Hz 布尔心跳。收到 true 就锁存。对齐或跟随期间，任一输入超过 100 ms 没有到达或发布者数量异常，也会锁存。按天空端单调接收时间检查，未测量自组网单程延迟。
+- 锁存会中断对齐、清除跟踪锚点并撤销 ready。桥已使能时按原有 trip 流程撤销输出并请求停止。联锁不能保证机械制动、防坠或在固定时间内停稳。
+- 两端锁存均在进程内。重启后仍需重新对齐和手动使能，不能把重启当作故障排除。
+
+### 人工复位
+
+先支撑主臂并松开按钮，确认两端静止、从臂输出为 false。排除过载、过温、反馈或供电异常。保留录包，查看 `/master/motor_fault` 与两端锁存状态。预警单独出现不会触发锁存。
+
+仅在地面锁存为 true 时，地面反馈和控制发送连续正常至少 0.5 秒后执行以下命令。服务不清除电机内部故障。
+
+```bash
+ros2 service call /master/reset_fault std_srvs/srv/Trigger '{}'
+```
+
+地面锁存为 false 且两路输入连续正常至少 0.5 秒后，若天空端仍锁存，在天空端执行以下命令。仅通信超时通常只需要这一步。
+
+```bash
+ros2 service call /rm_teleop/reset_master_fault std_srvs/srv/Trigger '{}'
+```
+
+检查返回 success 和两端锁存。复位不发送对齐或使能指令。重新完成只读检查、对齐，再人工使能。
 
 ## 准备主臂参数和模型
 
@@ -112,7 +139,9 @@ source install/setup.bash
 
 ros2 topic info -v /rm_driver/movej_canfd_cmd
 ros2 topic info -v /master_position_controller/commands
-timeout 5s ros2 topic echo --once /master/joint_states sensor_msgs/msg/JointState
+timeout 5s ros2 topic echo --once /master/validated_joint_states sensor_msgs/msg/JointState
+timeout 5s ros2 topic echo --once /master/fault_latched std_msgs/msg/Bool
+timeout 5s ros2 topic echo --once --qos-durability transient_local /rm_teleop/physical_master/fault_latched std_msgs/msg/Bool
 timeout 5s ros2 topic echo --once /rm_driver/udp_arm_coordinate std_msgs/msg/UInt16
 timeout 5s ros2 topic echo --once /rm_driver/udp_rm_err rm_ros_interfaces/msg/Rmerr
 timeout 5s ros2 topic echo --once /rm_contact_force/status diagnostic_msgs/msg/DiagnosticArray
@@ -126,7 +155,7 @@ do
 done
 ```
 
-确认从臂硬件输出 `false`、六轴反馈完整、CANFD 命令只有桥发布且只有从臂驱动订阅、坐标模式为 2、错误码为空或全零、力反馈为 `link6` 且无接触时诊断为 `free`、`compensation_validated=True`。两个布尔参数应为 `True`。总启动文件的默认配置下，三个数值依次为 `50.0 / 8.0 / 0.05`。终端 B 的独立启动示例如果使用 15/8 N 配置，第一个数值为 `15.0`。
+确认两端 fault_latched 均为 false、从臂硬件输出 `false`、六轴反馈完整、CANFD 命令只有桥发布且只有从臂驱动订阅、坐标模式为 2、错误码为空或全零、力反馈为 `link6` 且无接触时诊断为 `free`、`compensation_validated=True`。两个布尔参数应为 `True`。总启动文件的默认配置下，三个数值依次为 `50.0 / 8.0 / 0.05`。终端 B 的独立启动示例如果使用 15/8 N 配置，第一个数值为 `15.0`。
 
 ## 录包终端
 
@@ -144,6 +173,11 @@ cat > "$RUN/qos.yaml" <<'YAML'
   depth: 1
   reliability: reliable
   durability: transient_local
+/rm_teleop/physical_master/fault_latched:
+  history: keep_last
+  depth: 1
+  reliability: reliable
+  durability: transient_local
 /rm_teleop/physical_master/ready:
   history: keep_last
   depth: 1
@@ -153,7 +187,9 @@ YAML
 
 printf '录包目录 %s\n' "$RUN/bag"
 ros2 bag record -s sqlite3 -o "$RUN/bag" --qos-profile-overrides-path "$RUN/qos.yaml" \
-  /master/joint_states /master_position_controller/commands \
+  /master/joint_states /master/validated_joint_states /master_position_controller/commands \
+  /master/fault_latched /master/motor_fault /master/motor_temperature /teleop/master_enable \
+  /rm_teleop/physical_master/fault_latched \
   /rm_teleop/master/target /rm_teleop/canfd_reference_state /joint_states \
   /rm_teleop/physical_master/status /rm_teleop/physical_master/ready \
   /rm_teleop/status /rm_teleop/hardware_enabled \

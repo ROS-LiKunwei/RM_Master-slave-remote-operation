@@ -96,7 +96,7 @@ public:
         "/rm_teleop/physical_master/ready", rclcpp::QoS(1).reliable().transient_local(),
         [this](const std_msgs::msg::Bool & message) {
           physical_master_ready_ = message.data;
-          last_physical_master_ready_ = now();
+          last_physical_master_ready_ = std::chrono::steady_clock::now();
           if (!physical_master_ready_ && hardware_enabled_) {
             trip("physical master lost alignment, feedback or collision clearance");
           }
@@ -638,8 +638,9 @@ private:
   bool safety_ready(std::string & reason) const
   {
     if (physical_master_subscription_ &&
-      (!physical_master_ready_ ||
-      (now() - last_physical_master_ready_).seconds() > target_timeout_s_))
+      (!physical_master_ready_ || physical_master_subscription_->get_publisher_count() != 1 ||
+      std::chrono::steady_clock::now() - last_physical_master_ready_ >
+      std::chrono::duration<double>(target_timeout_s_)))
     {
       reason = "physical master readiness is missing, false or stale";
       return false;
@@ -1362,7 +1363,7 @@ private:
   bool allow_hardware_output_{false};
   bool hardware_enabled_{false};
   bool physical_master_ready_{false};
-  rclcpp::Time last_physical_master_ready_{0, 0, RCL_ROS_TIME};
+  std::chrono::steady_clock::time_point last_physical_master_ready_{};
   rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr physical_master_subscription_;
   bool canfd_follow_{false};
   bool require_enable_feedback_{true};
