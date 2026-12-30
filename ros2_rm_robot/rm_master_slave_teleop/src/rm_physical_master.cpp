@@ -27,7 +27,9 @@ using Trigger = std_srvs::srv::Trigger;
 using SetBool = std_srvs::srv::SetBool;
 using Bool = std_msgs::msg::Bool;
 using Command = std_msgs::msg::Float64MultiArray;
-constexpr double kTolerance = 0.01;
+// 主臂允许有到位静差。锁定的从臂仍按对齐开始时的实测角度检查漂移。
+constexpr double kMasterAlignmentToleranceRad = 0.10;
+constexpr double kSlaveHoldToleranceRad = 0.01;
 
 std::string read_model(const std::string & path)
 {
@@ -472,7 +474,7 @@ private:
       return;
     }
     if (!error.empty() || !hardware_.has_value() || *hardware_ || !command_ready() ||
-      max_abs_error(slave_, sync.slave) > kTolerance || elapsed > sync.duration + 3.0)
+      max_abs_error(slave_, sync.slave) > kSlaveHoldToleranceRad || elapsed > sync.duration + 3.0)
     {
       stop(error.empty() ? "alignment interrupted or timed out" : error);
       return;
@@ -495,7 +497,7 @@ private:
       command.data.push_back(next[index]);
     }
     command_->publish(command);
-    if (t < 1.0 || max_abs_error(master_, sync.goal) > kTolerance) {
+    if (t < 1.0 || max_abs_error(master_, sync.goal) > kMasterAlignmentToleranceRad) {
       sync.settled.reset();
     } else if (!sync.settled) {
       sync.settled = now;

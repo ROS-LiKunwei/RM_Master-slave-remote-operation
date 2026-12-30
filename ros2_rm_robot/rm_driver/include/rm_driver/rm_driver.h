@@ -15,9 +15,6 @@
 #ifndef RM_DRIVER__RM_DRIVER_H_
 #define RM_DRIVER__RM_DRIVER_H_
 
-#include <iterator>
-#include <array>
-#include <algorithm>
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -31,6 +28,9 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -38,6 +38,7 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -137,8 +138,8 @@
 #include "rm_ros_interfaces/msg/toolsoftwareversionv4.hpp"
 #include "rm_ros_interfaces/msg/alohastate.hpp"
 
-template<typename T, std::size_t N, std::size_t M>
-void copy_sdk_array(const T (&source)[N], std::array<T, M> & destination)
+template < typename T, std::size_t N, std::size_t M >
+void copy_sdk_array(const T(&source)[N], std::array < T, M > & destination)
 {
   static_assert(N == M, "SDK and ROS message array lengths must match");
   std::copy(std::begin(source), std::end(source), destination.begin());
@@ -163,11 +164,11 @@ int arm_dof_g = 6;
 // controller verison
 int controller_version = 3;
 // 灵巧手数据发布
-bool udp_hand_g = false;
+std::atomic < bool > udp_hand_g {false};
 // 末端设备基础信息发布
-bool rm_plus_base_g = false;
+std::atomic < bool > rm_plus_base_g {false};
 // 末端设备实时信息
-bool rm_plus_state_g = false;
+std::atomic < bool > rm_plus_state_g {false};
 // 拓展关节状态信息
 bool udp_expand_state_g = true;
 // 升降关节状态信息
@@ -179,54 +180,13 @@ bool udp_arm_current_status_state_g = true;
 // aloha状态信息
 bool udp_aloha_state_g = true;
 // 连接状态标志
-int connect_state_flag = 0;
+std::atomic < int > connect_state_flag {0};
 // api类
 RM_Service Rm_Api;
 // 机械臂TCp网络通信套接字
 // SOCKHANDLE m_sockhand = -1;
 // 机械臂控制句柄
 rm_robot_handle * robot_handle;
-
-typedef struct
-{
-  uint8_t err_len;
-  std::vector < uint32_t > err;
-} RM_ERR;
-
-// 机械臂状态参数
-typedef struct
-{
-  float joint[7];  // 关节角度
-  uint16_t err_flag[7];  // 关节错误代码
-  uint16_t sys_err;  // 系统错误代码
-  uint16_t arm_err;  // 机械臂错误代码
-  float one_force;  // 一维力传感器原始数据0.001N或0.001Nm
-  float six_force[6];  // 六维力数据
-  float joint_current[7];  // 机械臂电流数据
-  bool en_flag[7];  // 当前关节使能状态 ，1为上使能，0为掉使能
-  float joint_position[3];  // 当前末端关节位置，精度0.001°
-  float joint_temperature[7];  // 当前关节温度，精度0.001℃
-  float joint_voltage[7];  // 当前关节电压，精度0.001V
-  float joint_euler[3];  // 欧拉角
-  float joint_quat[4];  // 四元数
-  float zero_force[6];  // 当前力传感器系统外受力数据0.001N或0.001Nm
-  float work_zero_force[6];  // 当前工作坐标系下系统受到的外力数据
-  float tool_zero_force[6];  // 当前该工具坐标系下系统受到的外力数据
-  float one_zero_force;  // 一维力基准坐标系下系统受力数据
-  uint16_t control_version;  // 版本信息
-  uint16_t coordinate;  // 当前六维力传感器的基准坐标
-  uint16_t hand_angle[6];  // 手指角度数组，范围：0~2000.
-  uint16_t hand_pos[6];  // 手指位置数组，范围：0~1000.
-  uint16_t hand_state[6];  // 手指状态,0正在松开，1正在抓取，2位置到位停止，3力到位停止，5电流保护停止，6电缸堵转停止，7电缸故障停止
-  uint16_t hand_force[6];  // 灵巧手自由度电流，单位mN
-  uint16_t hand_err;  // 灵巧手系统错误，1表示有错误，0表示无错误
-  uint16_t arm_current_status;  // 当前机械臂状态上报，
-  float joint_speed[7];  // 当前关节速度，精度0.02RPM。
-  rm_plus_state_info_t udp_rm_plus_state_info;  // 末端设备实时信息
-  rm_plus_base_info_t udp_rm_plus_base_info;  // 末端设备实时信息
-  RM_ERR udp_rm_err;
-} JOINT_STATE_VALUE;
-JOINT_STATE_VALUE Udp_RM_Joint;
 
 std_msgs::msg::UInt16 sys_err_;  // 系统错误信息
 std_msgs::msg::UInt16 arm_err_;  // 机械臂错误信息
@@ -455,8 +415,9 @@ private:
   rclcpp::Subscription < rm_ros_interfaces::msg::Movec > ::SharedPtr MoveC_Cmd;
   /*******************************************角度透传运动控制订阅器*************************************/
   rclcpp::Subscription < rm_ros_interfaces::msg::Jointpos > ::SharedPtr Movej_CANFD_Cmd;
-  rclcpp::Publisher<rm_ros_interfaces::msg::CanfdSdkTiming>::SharedPtr canfd_sdk_timing_publisher_;
-  uint64_t canfd_sdk_sequence_{0};
+  rclcpp::Publisher < rm_ros_interfaces::msg::CanfdSdkTiming >
+  ::SharedPtr canfd_sdk_timing_publisher_;
+  uint64_t canfd_sdk_sequence_ {0};
   rclcpp::Subscription < rm_ros_interfaces::msg::Jointposcustom >
   ::SharedPtr Movej_CANFD_Custom_Cmd;
   /*******************************************角度透传运动控制订阅器*************************************/
@@ -865,14 +826,21 @@ class UdpPublisherNode: public rclcpp::Node
 {
 public:
   UdpPublisherNode();
+  ~UdpPublisherNode() override;
   /*******************************主动上报定时器数据处理回调函数**************************/
   void udp_timer_callback();
   void heart_timer_callback();
   bool read_data();
 
 private:
+  enum class Channel {Joints, Force, Protection};
+  void feedback_loop(Channel channel);
+  void stop_feedback();
+  std::array < std::thread, 3 > feedback_threads_;
+  uint64_t telemetry_cursor_ = 0;
   void publish_udp_joint_timing();
-  rclcpp::Publisher<rm_ros_interfaces::msg::UdpJointTiming>::SharedPtr udp_joint_timing_publisher_;
+  rclcpp::Publisher < rm_ros_interfaces::msg::UdpJointTiming >
+  ::SharedPtr udp_joint_timing_publisher_;
   rclcpp::CallbackGroup::SharedPtr callback_group_time1_;
   rclcpp::CallbackGroup::SharedPtr callback_group_time2_;
   rclcpp::CallbackGroup::SharedPtr callback_group_time3_;
@@ -904,7 +872,7 @@ private:
   rclcpp::Publisher < rm_ros_interfaces::msg::Udpliftstate > ::SharedPtr Lift_State_Result;  // 升降关节发布器
   rclcpp::Publisher < rm_ros_interfaces::msg::Udpexpandstate > ::SharedPtr Expand_State_Result;  // 拓展关节发布器
   rclcpp::Publisher < rm_ros_interfaces::msg::Alohastate > ::SharedPtr Aloha_State_Result;  // aloha状态发布器
-  int connect_state = 0;  // 网络连接状态
+  std::atomic < int > connect_state {0};  // 网络连接状态
   int come_time = 0;
   std::chrono::steady_clock::time_point next_reconnect_attempt_ {};
   struct sockaddr_in clientAddr;

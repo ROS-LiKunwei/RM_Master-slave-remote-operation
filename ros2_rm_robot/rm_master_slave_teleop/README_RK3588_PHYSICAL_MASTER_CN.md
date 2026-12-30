@@ -215,6 +215,8 @@ timeout 5s ros2 topic echo --once --qos-durability transient_local --qos-depth 1
 
 对齐轨迹以 200 Hz 下发。六轴最小 snap 轨迹共用时长，同时满足各关节的峰值速度、加速度和 jerk 限制。在现场 YAML 中可配置 `master_sync_speed_rad_s`（默认 0.30）、`master_sync_acceleration_rad_s2`（默认 2.0）、`master_sync_jerk_rad_s3`（默认 8.0）。参数在节点启动时读取。
 
+轨迹结束后，主臂六个关节的实测角与各自对齐目标的绝对误差都要连续 100 ms 不超过 0.10 rad（约 5.73°）。超过 3 s 仍未满足条件则对齐超时。对齐期间，从臂任一关节相对起始角的变化超过 0.01 rad（约 0.57°）就中断对齐。跟随模式以对齐完成时两臂的实测角为起点，按主臂后续角度增量生成从臂目标。
+
 ```bash
 timeout 5s ros2 topic echo --once /rm_teleop/master/target sensor_msgs/msg/JointState
 timeout 5s ros2 topic echo --once /joint_states sensor_msgs/msg/JointState

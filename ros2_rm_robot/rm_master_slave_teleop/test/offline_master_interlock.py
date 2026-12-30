@@ -37,12 +37,15 @@ def main():
     enable = node.create_client(SetBool, isolated("/rm_teleop/set_physical_master_enabled"))
     reset = node.create_client(Trigger, isolated("/rm_teleop/reset_master_fault"))
     positions = [0.] * 6
+    slave_positions = [0.] * 6
+    master_j2_error = 0.
     goals = []
     states = []
     status = []
 
     def follow(msg):
         positions[:] = msg.data
+        positions[1] += master_j2_error
 
     node.create_subscription(Float64MultiArray, isolated("/master_position_controller/commands"), follow, 10)
     node.create_subscription(JointState, isolated("/rm_teleop/master/target"), goals.append, 10)
@@ -61,7 +64,7 @@ def main():
             if heartbeat is not None:
                 fault.publish(Bool(data=heartbeat))
             master.publish(JointState(name=[f"link{i}_joint" for i in range(1, 7)], position=positions))
-            slave.publish(JointState(name=[f"joint{i}" for i in range(1, 7)], position=[0.] * 6))
+            slave.publish(JointState(name=[f"joint{i}" for i in range(1, 7)], position=slave_positions))
             for _ in range(4):
                 rclpy.spin_once(node, timeout_sec=.002)
             time.sleep(.003)
@@ -78,8 +81,32 @@ def main():
         heartbeat = False
         deadline = time.monotonic() + .4
         wait(lambda: time.monotonic() > deadline)
+
+        # 主臂任一轴超出到位容差，保持到超时也不能发布从臂目标。
+        master_j2_error = .1001
+        assert call(enable, start)
+        wait(lambda: status[-1].data == "alignment interrupted or timed out")
+        assert not goals and not states[-1].data
+
+        # 对齐时从臂仍锁定，漂移保护独立于主臂到位容差。
+        master_j2_error = 0.
+        status.clear()
+        assert call(enable, start)
+        wait(lambda: status and "alignment started" in status[-1].data)
+        slave_positions[2] = .0101
+        wait(lambda: "alignment interrupted" in status[-1].data)
+        assert not goals and not states[-1].data
+        slave_positions[2] = 0.
+        deadline = time.monotonic() + .2
+        wait(lambda: time.monotonic() > deadline)
+
+        # 负向静差恰好达到上限时允许对齐，第一帧目标仍从从臂实测角起步。
+        master_j2_error = -.10
         assert call(enable, start)
         wait(lambda: goals)
+        assert positions[1] == -.10
+        assert list(goals[0].position) == slave_positions
+        print("PASS master alignment tolerance and locked slave drift guard")
         heartbeat = None  # 保持有效位置流，仅停心跳
         wait(lambda: states[-1].data)
         assert not call(reset, Trigger.Request())

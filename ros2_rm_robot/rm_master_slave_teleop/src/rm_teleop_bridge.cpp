@@ -378,11 +378,28 @@ private:
     }
   }
 
-  // 以下三个控制器状态回调在硬件已使能时发现故障，会立即触发 trip()。
+  // 关节、测力与保护状态分别发布。不能用新的关节角证明错误码仍然有效。
+  // 控制周期之外，恢复首帧也要检查间隔，防止一次长等待被新帧覆盖。
+  using Receipt = std::optional<std::chrono::steady_clock::time_point>;
+
+  bool status_fresh(const Receipt & last, std::chrono::steady_clock::time_point current) const
+  {
+    return last && current - *last <= std::chrono::duration<double>(feedback_timeout_s_);
+  }
+
+  void record_status(Receipt & last, bool required, const char * timeout)
+  {
+    const auto current = std::chrono::steady_clock::now();
+    if (hardware_enabled_ && required && !status_fresh(last, current)) {
+      trip(timeout);
+    }
+    last = current;
+  }
+
   void on_joint_error(const rm_ros_interfaces::msg::Jointerrorcode::SharedPtr message)
   {
     // 任一 joint_error != 0：活动状态下跳闸
-    have_joint_error_feedback_ = true;
+    record_status(joint_error_time_, require_error_feedback_, "joint error feedback timed out");
     joint_error_ok_ = message->joint_error.size() >= kJointCount &&
       std::all_of(message->joint_error.begin(), message->joint_error.end(),
       [](std::uint16_t value) {return value == 0;});
@@ -394,8 +411,8 @@ private:
   void on_rm_error(const rm_ros_interfaces::msg::Rmerr::SharedPtr message)
   {
     // udp_rm_err 报告非零错误：活动状态下跳闸
-    have_rm_error_feedback_ = true;
-    rm_error_ok_ = message->err_len == 0 ||
+    record_status(rm_error_time_, require_error_feedback_, "robot error feedback timed out");
+    rm_error_ok_ = message->err_len == message->err.size() &&
       std::all_of(message->err.begin(), message->err.end(),
       [](std::int32_t value) {return value == 0;});
     if (!rm_error_ok_ && hardware_enabled_) {
@@ -406,7 +423,7 @@ private:
   void on_joint_enable(const rm_ros_interfaces::msg::Jointenflag::SharedPtr message)
   {
     // 任一关节未使能：活动状态下跳闸
-    have_enable_feedback_ = true;
+    record_status(joint_enable_time_, require_enable_feedback_, "joint enable feedback timed out");
     joint_enable_ok_ = message->joint_en_flag.size() >= kJointCount &&
       std::all_of(message->joint_en_flag.begin(), message->joint_en_flag.begin() + kJointCount,
       [](bool value) {return value;});
@@ -656,15 +673,17 @@ private:
       return false;
     }
     // 3. 若 require_enable_feedback 为 true，要求已收到反馈且六个关节全部使能。
-    if (require_enable_feedback_ && (!have_enable_feedback_ || !joint_enable_ok_)) {
-      reason = "joint enable feedback is missing or not all enabled";
+    const auto current = std::chrono::steady_clock::now();
+    if (require_enable_feedback_ && (!status_fresh(joint_enable_time_, current) || !joint_enable_ok_)) {
+      reason = "joint enable feedback is missing, stale or not all enabled";
       return false;
     }
     // 4. 若 require_error_feedback 为 true，要求已收到两类错误反馈且最近一次均无故障。
     if (require_error_feedback_ &&
-      (!have_joint_error_feedback_ || !have_rm_error_feedback_ || !joint_error_ok_ || !rm_error_ok_))
+      (!status_fresh(joint_error_time_, current) || !status_fresh(rm_error_time_, current) ||
+      !joint_error_ok_ || !rm_error_ok_))
     {
-      reason = "controller error feedback is missing or reports a fault";
+      reason = "controller error feedback is missing, stale or reports a fault";
       return false;
     }
     // 5. 真实测量位置仍在配置关节限位内。
@@ -1389,9 +1408,9 @@ private:
   std::unique_ptr<rm_ruckig_otg::AbgPredictor> canfd_abg_;
   bool have_feedback_{false};
   bool have_target_{false};
-  bool have_joint_error_feedback_{false};
-  bool have_rm_error_feedback_{false};
-  bool have_enable_feedback_{false};
+  Receipt joint_error_time_;
+  Receipt rm_error_time_;
+  Receipt joint_enable_time_;
   bool joint_error_ok_{false};
   bool rm_error_ok_{false};
   bool joint_enable_ok_{false};

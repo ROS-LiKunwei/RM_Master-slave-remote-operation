@@ -1,0 +1,34 @@
+rm_physical_master:
+  ros__parameters:
+    sync_only: true
+    master_sync_speed_rad_s: 0.30
+    master_sync_acceleration_rad_s2: 2.0
+    master_sync_jerk_rad_s3: 8.0
+    # Allow the idle /motor_can_node self-test publisher only when it also receives commands.
+    allow_motor_can_self_test_publisher: true
+    # Permit one passive /rosbag2_recorder beside the ground controller.
+    allow_master_command_recorder: true
+    master_collision_group: master_arm
+    # Absolute paths to the installed, validated ground-arm models.
+    master_urdf: "/home/cat/rm_ws/install/rm_ground_master_description/share/rm_ground_master_description/urdf/ground_master.urdf"
+    master_srdf: "/home/cat/rm_ws/install/rm_ground_master_description/share/rm_ground_master_description/config/ground_master.srdf"
+
+    # Ordered by corresponding slave axis, joint1 through joint6.
+    # Verify these names against /master/joint_states on the ground controller.
+    master_joint_names: [link1_joint, link2_joint, link3_joint, link4_joint, link5_joint, link6_joint]
+
+    # 新版倒装主臂，主从 ROS 关节按同序、同向、单位增益映射。
+    # Command order is the ground controller's Float64MultiArray slot order.
+    master_command_joint_order: [link1_joint, link2_joint, link3_joint, link4_joint, link5_joint, link6_joint]
+    # For each slave axis: slave_angle = gain * master_angle + offset.
+    master_joint_gains: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+    master_joint_offsets_rad: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    # ROS 角度到主臂 URDF 角度的零偏，仅用于模型限位与自碰撞。
+    master_model_joint_offsets_rad: [0.0, 0.0, 0.0, 0.0, 0.0, 1.57]
+    master_lower_limits_rad: [-2.9, -3.0, -3.0, -3.0, -3.0, -3.0]
+    master_upper_limits_rad: [2.9, 3.0, 3.0, 3.0, 3.0, 3.0]
+
+    # From the RML63 III bridge profile, reserving its 0.03 rad joint margin.
+    # Keep the previously tested board-side J6 interval.
+    slave_lower_limits_rad: [-3.076, -3.076, -3.076, -3.076, -3.076, -3.14]
+    slave_upper_limits_rad: [3.076, 3.076, 2.5007, 3.076, 3.076, 3.14]

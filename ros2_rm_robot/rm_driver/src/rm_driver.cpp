@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 
 using namespace std::chrono_literals;
 
@@ -31,8 +32,8 @@ char arm_ownership_endpoint[INET_ADDRSTRLEN + 7] {};
 
 int64_t steady_now_ns()
 {
-  using namespace std::chrono;
-  return duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+    std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 // Buffer a bounded batch from the SDK thread. Sequence gaps expose discarded diagnostics.
@@ -63,6 +64,81 @@ void capture_udp_joint_timing(const rm_realtime_arm_joint_state_t & data)
     sample.joint_speed_sdk_raw[i] =
       present && sample.joint_speed_requested ? data.joint_status.joint_speed[i] : 0;
   }
+}
+
+// SDK 回调不调用 ROS。各发布线程使用独立读指针，复制完成后立即释放锁。
+// 5 ms 一帧，保留约 100 ms 的历史，避免一次短暂调度延迟漏掉瞬时错误或力峰值。
+struct UdpFrame
+{
+  std::chrono::steady_clock::time_point received;
+  rm_realtime_arm_joint_state_t data;
+};
+
+class UdpFeedback
+{
+public:
+  void push(const rm_realtime_arm_joint_state_t & data)
+  {
+    const auto now = std::chrono::steady_clock::now();
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (closed_) {return;}
+      frames_[sequence_++ % frames_.size()] = UdpFrame{now, data};
+    }
+    available_.notify_all();
+  }
+
+  // 关节与低优先级遥测取最新帧，力与保护状态按序取帧。停流时不重发旧值。
+  bool read(uint64_t & cursor, UdpFrame & frame, bool latest, bool wait)
+  {
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (true) {
+      if (wait) {
+        available_.wait(lock, [&] {return closed_ || sequence_ != cursor;});
+      }
+      if (closed_ || sequence_ == cursor) {return false;}
+      if (latest || sequence_ - cursor > frames_.size()) {
+        cursor = sequence_ - 1;
+      }
+      const auto & next = frames_[cursor++ % frames_.size()];
+      if (std::chrono::steady_clock::now() - next.received > 100ms) {
+        // 超时后由桥的保护逻辑处理，不把积压帧作为新测量补发。
+        cursor = sequence_;
+        continue;
+      }
+      frame = next;
+      return true;
+    }
+  }
+
+  void close()
+  {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      closed_ = true;
+    }
+    available_.notify_all();
+  }
+
+private:
+  std::mutex mutex_;
+  std::condition_variable available_;
+  std::array<UdpFrame, 20> frames_{};
+  uint64_t sequence_ = 0;
+  bool closed_ = false;
+};
+
+UdpFeedback udp_feedback;
+std::atomic<int> force_sensor_version{1};
+
+void assign_force(rm_ros_interfaces::msg::Sixforce & msg, const float (& force)[6])
+{
+  msg.force_fx = force[0];
+  msg.force_fy = force[1];
+  msg.force_fz = force[2];
+  msg.force_mx = force[3];
+  msg.force_my = force[4];
+  msg.force_mz = force[5];
 }
 
 class ShutdownRequested : public std::runtime_error
@@ -1028,7 +1104,7 @@ void RmArm::Set_UDP_Configuration(
   if (res == 0) {
     RCLCPP_INFO(
       this->get_logger(), "UDP_Configuration is cycle:%dms,port:%d,force_coordinate:%d,ip:%s,hand:%d,rm_plus_base:%d,rm_plus_state:%d,speed:%d\n", udp_cycle, udp_port, udp_force_coordinate,
-      udp_ip.c_str(), udp_hand_g, rm_plus_base_g, rm_plus_state_g,
+      udp_ip.c_str(), udp_hand_g.load(), rm_plus_base_g.load(), rm_plus_state_g.load(),
       config.custom_config.joint_speed);
   } else {
     RCLCPP_INFO(this->get_logger(), "The set_realtime_push error code is %d\n", res);
@@ -1052,15 +1128,14 @@ void RmArm::Get_Arm_Version()
     }
     RCLCPP_INFO(this->get_logger(), "product_version = %s", arm_software_info.product_version);
     // Fallback for firmware that does not answer the robot-info query.
-    Udp_RM_Joint.control_version = 1;
+    force_sensor_version = 1;
     const std::string product_version(arm_software_info.product_version);
     for (std::size_t i = 0; i < product_version.size(); ++i) {
       if (product_version[i] == 'F' && (i == 0 || product_version[i - 1] != 'T')) {
-        Udp_RM_Joint.control_version = 2;
+        force_sensor_version = 2;
         break;
       }
     }
-    // RCLCPP_INFO (this->get_logger(),"control_version = %d",Udp_RM_Joint.control_version);
   } else {
     RCLCPP_INFO(this->get_logger(), "Service_Get_Arm_Software_Version error = %d", res);
   }
@@ -1078,13 +1153,13 @@ void RmArm::Get_Controller_Version()
       case RM_MODEL_RM_SF_E:
       case RM_MODEL_RM_ISF_E:
       case RM_MODEL_RM_ISFV_E:
-        Udp_RM_Joint.control_version = 2;
+        force_sensor_version = 2;
         break;
       case RM_MODEL_RM_ZF_E:
-        Udp_RM_Joint.control_version = 3;
+        force_sensor_version = 3;
         break;
       default:
-        Udp_RM_Joint.control_version = 1;
+        force_sensor_version = 1;
         break;
     }
     RCLCPP_INFO(
@@ -3457,107 +3532,79 @@ void Udp_Robot_Status_Callback(rm_realtime_arm_joint_state_t data)
   if (udp_joint_timing_requested.load(std::memory_order_relaxed)) {
     capture_udp_joint_timing(data);
   }
-  for (int i = 0; i < 6; i++) {
-    Udp_RM_Joint.joint[i] = data.joint_status.joint_position[i];
-    Udp_RM_Joint.err_flag[i] = data.joint_status.joint_err_code[i];
-    Udp_RM_Joint.joint_current[i] = data.joint_status.joint_current[i];
-    Udp_RM_Joint.en_flag[i] = data.joint_status.joint_en_flag[i];
-    Udp_RM_Joint.joint_speed[i] = data.joint_status.joint_speed[i];
-    Udp_RM_Joint.joint_temperature[i] = data.joint_status.joint_temperature[i];
-    Udp_RM_Joint.joint_voltage[i] = data.joint_status.joint_voltage[i];
+  if (data.errCode != 0 || data.err.err_len > sizeof(data.err.err) / sizeof(data.err.err[0])) {
+    return;
   }
-  // RCLCPP_INFO (this->get_logger(),"speed %f %f %f %f %f %f\n",data.joint_status.joint_speed[0],data.joint_status.joint_speed[1],data.joint_status.joint_speed[2],data.joint_status.joint_speed[3],data.joint_status.joint_speed[4],data.joint_status.joint_speed[5]);
-  // std::cout<<"joint_speed is "<<data.joint_status.joint_speed[0]<<data.joint_status.joint_speed[1]<<data.joint_status.joint_speed[2]<<data.joint_status.joint_speed[3]<<data.joint_status.joint_speed[4]<<data.joint_status.joint_speed[5]<<std::endl;
-  if (arm_dof_g == 7) {
-    Udp_RM_Joint.joint[6] = data.joint_status.joint_position[6];
-    Udp_RM_Joint.err_flag[6] = data.joint_status.joint_err_code[6];
-    Udp_RM_Joint.joint_current[6] = data.joint_status.joint_current[6];
-    Udp_RM_Joint.en_flag[6] = data.joint_status.joint_en_flag[6];
-    Udp_RM_Joint.joint_speed[6] = data.joint_status.joint_speed[6];
-    Udp_RM_Joint.joint_temperature[6] = data.joint_status.joint_temperature[6];
-    Udp_RM_Joint.joint_voltage[6] = data.joint_status.joint_voltage[6];
-  }
-  if (Udp_RM_Joint.udp_rm_err.err_len != data.err.err_len) {
-    Udp_RM_Joint.udp_rm_err.err_len = data.err.err_len;
-    Udp_RM_Joint.udp_rm_err.err.resize(Udp_RM_Joint.udp_rm_err.err_len);
-    for (int i = 0; i < Udp_RM_Joint.udp_rm_err.err_len; i++) {
-      Udp_RM_Joint.udp_rm_err.err[i] = data.err.err[i];
-    }
-  }
-
-  if (Udp_RM_Joint.control_version == 2) {
-    for (int i = 0; i < 6; i++) {
-      Udp_RM_Joint.six_force[i] = data.force_sensor.force[i];
-      Udp_RM_Joint.zero_force[i] = data.force_sensor.zero_force[i];
-    }
-  }
-  if (udp_hand_g == true) {
-    for (int i = 0; i < 6; i++) {
-      Udp_RM_Joint.hand_angle[i] = data.handState.hand_angle[i];
-      Udp_RM_Joint.hand_force[i] = data.handState.hand_force[i];
-      Udp_RM_Joint.hand_pos[i] = data.handState.hand_pos[i];
-      Udp_RM_Joint.hand_state[i] = data.handState.hand_state[i];
-    }
-    Udp_RM_Joint.hand_err = data.handState.hand_err;
-  }
-
-  if (rm_plus_base_g == true) {
-    Udp_RM_Joint.udp_rm_plus_base_info = data.plus_base_info;
-  }
-
-  if (rm_plus_state_g == true) {
-    Udp_RM_Joint.udp_rm_plus_state_info = data.plus_state_info;
-  }
-  if (udp_lift_state_g == true) {
-    udp_lift_data_.height = data.liftState.height;
-    udp_lift_data_.pos = data.liftState.pos;
-    udp_lift_data_.current = data.liftState.current;
-    udp_lift_data_.err_flag = data.liftState.err_flag;
-    udp_lift_data_.en_flag = data.liftState.en_flag;
-  }
-  if (udp_expand_state_g == true) {
-    udp_expand_data_.pos = data.expandState.pos;
-    udp_expand_data_.current = data.expandState.current;
-    udp_expand_data_.err_flag = data.expandState.err_flag;
-    udp_expand_data_.joint_id = data.expandState.joint_id;
-    udp_expand_data_.mode = data.expandState.mode;
-  }
-  udp_aloha_data_.io1_state = data.aloha_state.io1_state;
-  udp_aloha_data_.io2_state = data.aloha_state.io2_state;
-  Udp_RM_Joint.joint_position[0] = data.waypoint.position.x;
-  Udp_RM_Joint.joint_position[1] = data.waypoint.position.y;
-  Udp_RM_Joint.joint_position[2] = data.waypoint.position.z;
-
-  Udp_RM_Joint.joint_quat[0] = data.waypoint.quaternion.w;
-  Udp_RM_Joint.joint_quat[1] = data.waypoint.quaternion.x;
-  Udp_RM_Joint.joint_quat[2] = data.waypoint.quaternion.y;
-  Udp_RM_Joint.joint_quat[3] = data.waypoint.quaternion.z;
-
-  Udp_RM_Joint.joint_euler[0] = data.waypoint.euler.rx;
-  Udp_RM_Joint.joint_euler[1] = data.waypoint.euler.ry;
-  Udp_RM_Joint.joint_euler[2] = data.waypoint.euler.rz;
-
-  Udp_RM_Joint.arm_current_status = data.arm_current_status;
-  // std::cout<<"callback arm_current_status is "<<Udp_RM_Joint.arm_current_status<<std::endl;
-
-  if (Udp_RM_Joint.control_version == 3) {
-    Udp_RM_Joint.one_force = data.force_sensor.force[0];
-    Udp_RM_Joint.one_zero_force = data.force_sensor.zero_force[0];
-  }
-  // Udp_RM_Joint.sys_err = data.sys_err;
-  // Udp_RM_Joint.arm_err = data.arm_err;
-  Udp_RM_Joint.coordinate = data.force_sensor.coordinate;
-  // if(udp_hand_g == true)
-  // {
-
-  // }
+  udp_feedback.push(data);
 }
 
+void UdpPublisherNode::feedback_loop(Channel channel)
+{
+  uint64_t cursor = 0;
+  UdpFrame frame;
+  try {
+    while (rclcpp::ok() && udp_feedback.read(cursor, frame, channel == Channel::Joints, true)) {
+      if (!rclcpp::ok()) {break;}
+      if (connect_state.load() != 0) {continue;}
+      const auto & joints = frame.data.joint_status;
+      if (channel == Channel::Joints) {
+        for (int i = 0; i < arm_dof_g; ++i) {
+          udp_real_joint_.position[i] = joints.joint_position[i] * DEGREE_RAD;
+        }
+        // 采用 SDK 到达时刻，避免线程排队把旧的关节反馈标记成新 TF。
+        const auto age = std::chrono::steady_clock::now() - frame.received;
+        udp_real_joint_.header.stamp = now() - rclcpp::Duration(age);
+        Joint_Position_Result->publish(udp_real_joint_);
+      } else if (channel == Channel::Force) {
+        if (force_sensor_version.load() == 2) {
+          assign_force(udp_sixforce_, frame.data.force_sensor.force);
+          Six_Force_Result->publish(udp_sixforce_);
+        }
+      } else {
+        const auto & errors = frame.data.err;
+        // 错误个数不变时，错误码本身也可能发生变化。
+        udp_rm_err_.err_len = errors.err_len;
+        udp_rm_err_.err.assign(errors.err, errors.err + errors.err_len);
+        udp_joint_error_code_.dof = arm_dof_g;
+        for (int i = 0; i < arm_dof_g; ++i) {
+          udp_joint_error_code_.joint_error[i] = joints.joint_err_code[i];
+          udp_joint_en_flag_.joint_en_flag[i] = joints.joint_en_flag[i];
+        }
+        // 单个状态发布也可能阻塞，返回后不能再用过期帧刷新另外两路状态。
+        Rm_Err_Result->publish(udp_rm_err_);
+        if (std::chrono::steady_clock::now() - frame.received > 100ms) {continue;}
+        Joint_Error_Code_Result->publish(udp_joint_error_code_);
+        if (std::chrono::steady_clock::now() - frame.received > 100ms) {continue;}
+        Joint_En_Flag_Result->publish(udp_joint_en_flag_);
+      }
+    }
+  } catch (const std::exception & error) {
+    if (rclcpp::ok()) {
+      RCLCPP_ERROR(get_logger(), "UDP feedback stopped: %s", error.what());
+      udp_feedback.close();
+    }
+  }
+}
+
+void UdpPublisherNode::stop_feedback()
+{
+  udp_feedback.close();
+  for (auto & thread : feedback_threads_) {
+    if (thread.joinable()) {thread.join();}
+  }
+}
+
+UdpPublisherNode::~UdpPublisherNode()
+{
+  stop_feedback();
+}
 
 void UdpPublisherNode::publish_udp_joint_timing()
 {
   const bool requested = udp_joint_timing_publisher_->get_subscription_count() > 0;
-  const bool was_requested = udp_joint_timing_requested.exchange(requested, std::memory_order_relaxed);
+  const bool was_requested = udp_joint_timing_requested.exchange(
+    requested,
+    std::memory_order_relaxed);
   if (!requested && !was_requested) {
     return;
   }
@@ -3580,79 +3627,52 @@ void UdpPublisherNode::publish_udp_joint_timing()
 void UdpPublisherNode::udp_timer_callback()
 {
   if (connect_state == 0) {
-    // Rm_Api.Service_Realtime_Arm_Joint_State(Udp_RobotStatuscallback);
     Rm_Api.rm_realtime_arm_state_call_back(Udp_Robot_Status_Callback);
-    udp_joint_error_code_.dof = 6;
-    for (int i = 0; i < 6; i++) {
-      udp_real_joint_.position[i] = Udp_RM_Joint.joint[i] * DEGREE_RAD;
-      udp_joint_error_code_.joint_error[i] = Udp_RM_Joint.err_flag[i];
-      udp_joint_current_.joint_current[i] = Udp_RM_Joint.joint_current[i];
-      udp_joint_en_flag_.joint_en_flag[i] = Udp_RM_Joint.en_flag[i];
-      udp_joint_speed_.joint_speed[i] = Udp_RM_Joint.joint_speed[i];
-      udp_joint_temperature_.joint_temperature[i] = Udp_RM_Joint.joint_temperature[i];
-      udp_joint_voltage_.joint_voltage[i] = Udp_RM_Joint.joint_voltage[i];
+    publish_udp_joint_timing();
+    UdpFrame frame;
+    if (!udp_feedback.read(telemetry_cursor_, frame, true, false)) {return;}
+    const auto & data = frame.data;
+    const auto & joints = data.joint_status;
+    for (int i = 0; i < arm_dof_g; ++i) {
+      udp_joint_current_.joint_current[i] = joints.joint_current[i];
+      udp_joint_speed_.joint_speed[i] = joints.joint_speed[i];
+      udp_joint_temperature_.joint_temperature[i] = joints.joint_temperature[i];
+      udp_joint_voltage_.joint_voltage[i] = joints.joint_voltage[i];
     }
-    if (arm_dof_g == 7) {
-      udp_real_joint_.position[6] = Udp_RM_Joint.joint[6] * DEGREE_RAD;
-      udp_joint_error_code_.joint_error[6] = Udp_RM_Joint.err_flag[6];
-      udp_joint_current_.joint_current[6] = Udp_RM_Joint.joint_current[6];
-      udp_joint_en_flag_.joint_en_flag[6] = Udp_RM_Joint.en_flag[6];
-      udp_joint_speed_.joint_speed[6] = Udp_RM_Joint.joint_speed[6];
-      udp_joint_temperature_.joint_temperature[6] = Udp_RM_Joint.joint_temperature[6];
-      udp_joint_voltage_.joint_voltage[6] = Udp_RM_Joint.joint_voltage[6];
-      udp_joint_error_code_.dof = 7;
-    }
-    if (udp_rm_err_.err_len != Udp_RM_Joint.udp_rm_err.err_len) {
-      udp_rm_err_.err_len = Udp_RM_Joint.udp_rm_err.err_len;
-      udp_rm_err_.err.resize(udp_rm_err_.err_len);
-      for (int i = 0; i < udp_rm_err_.err_len; i++) {
-        udp_rm_err_.err[i] = Udp_RM_Joint.udp_rm_err.err[i];
-      }
-    }
-    this->Rm_Err_Result->publish(udp_rm_err_);
-    udp_real_joint_.header.stamp = this->now();
-    this->Joint_Position_Result->publish(udp_real_joint_);
-    this->Joint_Error_Code_Result->publish(udp_joint_error_code_);
-
     this->Joint_Current_Result->publish(udp_joint_current_);
-    this->Joint_En_Flag_Result->publish(udp_joint_en_flag_);
-
     this->Joint_Temperature_Result->publish(udp_joint_temperature_);
     this->Joint_Voltage_Result->publish(udp_joint_voltage_);
 
-    udp_arm_pose_.position.x = Udp_RM_Joint.joint_position[0];
-    udp_arm_pose_.position.y = Udp_RM_Joint.joint_position[1];
-    udp_arm_pose_.position.z = Udp_RM_Joint.joint_position[2];
-    udp_arm_pose_.orientation.w = Udp_RM_Joint.joint_quat[0];
-    udp_arm_pose_.orientation.x = Udp_RM_Joint.joint_quat[1];
-    udp_arm_pose_.orientation.y = Udp_RM_Joint.joint_quat[2];
-    udp_arm_pose_.orientation.z = Udp_RM_Joint.joint_quat[3];
+    const auto & pose = data.waypoint;
+    udp_arm_pose_.position.x = pose.position.x;
+    udp_arm_pose_.position.y = pose.position.y;
+    udp_arm_pose_.position.z = pose.position.z;
+    udp_arm_pose_.orientation.w = pose.quaternion.w;
+    udp_arm_pose_.orientation.x = pose.quaternion.x;
+    udp_arm_pose_.orientation.y = pose.quaternion.y;
+    udp_arm_pose_.orientation.z = pose.quaternion.z;
     this->Arm_Position_Result->publish(udp_arm_pose_);
-    udp_joint_pose_euler_.euler[0] = Udp_RM_Joint.joint_euler[0];
-    udp_joint_pose_euler_.euler[1] = Udp_RM_Joint.joint_euler[1];
-    udp_joint_pose_euler_.euler[2] = Udp_RM_Joint.joint_euler[2];
-    udp_joint_pose_euler_.position[0] = Udp_RM_Joint.joint_position[0];
-    udp_joint_pose_euler_.position[1] = Udp_RM_Joint.joint_position[1];
-    udp_joint_pose_euler_.position[2] = Udp_RM_Joint.joint_position[2];
+    udp_joint_pose_euler_.euler[0] = pose.euler.rx;
+    udp_joint_pose_euler_.euler[1] = pose.euler.ry;
+    udp_joint_pose_euler_.euler[2] = pose.euler.rz;
+    udp_joint_pose_euler_.position[0] = pose.position.x;
+    udp_joint_pose_euler_.position[1] = pose.position.y;
+    udp_joint_pose_euler_.position[2] = pose.position.z;
     this->Joint_Pose_Euler_Result->publish(udp_joint_pose_euler_);
-    // sys_err_.data = Udp_RM_Joint.sys_err;
-    // this->Sys_Err_Result->publish(sys_err_);
-    // arm_err_.data = Udp_RM_Joint.arm_err;
-    // this->Arm_Err_Result->publish(arm_err_);
-    arm_coordinate_.data = Udp_RM_Joint.coordinate;
+    arm_coordinate_.data = data.force_sensor.coordinate;
     this->Arm_Coordinate_Result->publish(arm_coordinate_);
     if (udp_hand_g == true) {
       for (int i = 0; i < 6; i++) {
-        udp_hand_status_.hand_angle[i] = Udp_RM_Joint.hand_angle[i];
-        udp_hand_status_.hand_force[i] = Udp_RM_Joint.hand_force[i];
-        udp_hand_status_.hand_pos[i] = Udp_RM_Joint.hand_pos[i];
-        udp_hand_status_.hand_state[i] = Udp_RM_Joint.hand_state[i];
+        udp_hand_status_.hand_angle[i] = data.handState.hand_angle[i];
+        udp_hand_status_.hand_force[i] = data.handState.hand_force[i];
+        udp_hand_status_.hand_pos[i] = data.handState.hand_pos[i];
+        udp_hand_status_.hand_state[i] = data.handState.hand_state[i];
       }
-      udp_hand_status_.hand_err = Udp_RM_Joint.hand_err;
+      udp_hand_status_.hand_err = data.handState.hand_err;
       this->Hand_Status_Result->publish(udp_hand_status_);
     }
     if (rm_plus_base_g == true) {
-      const auto & info = Udp_RM_Joint.udp_rm_plus_base_info;
+      const auto & info = data.plus_base_info;
       copy_sdk_array(info.pos_up, udp_rm_plus_base_.pos_up);
       copy_sdk_array(info.pos_low, udp_rm_plus_base_.pos_low);
       copy_sdk_array(info.angle_up, udp_rm_plus_base_.angle_up);
@@ -3682,7 +3702,7 @@ void UdpPublisherNode::udp_timer_callback()
       this->Rm_Plus_Base_Result->publish(udp_rm_plus_base_);
     }
     if (rm_plus_state_g == true) {
-      const auto & info = Udp_RM_Joint.udp_rm_plus_state_info;
+      const auto & info = data.plus_state_info;
       udp_rm_plus_state_.sys_state = info.sys_state;
       copy_sdk_array(info.dof_state, udp_rm_plus_state_.dof_state);
       copy_sdk_array(info.dof_err, udp_rm_plus_state_.dof_err);
@@ -3699,22 +3719,26 @@ void UdpPublisherNode::udp_timer_callback()
       copy_sdk_array(info.force, udp_rm_plus_state_.force);
       this->Rm_Plus_State_Result->publish(udp_rm_plus_state_);
     }
-    if (Udp_RM_Joint.control_version == 2) {
-      udp_sixforce_.force_fx = Udp_RM_Joint.six_force[0];
-      udp_sixforce_.force_fy = Udp_RM_Joint.six_force[1];
-      udp_sixforce_.force_fz = Udp_RM_Joint.six_force[2];
-      udp_sixforce_.force_mx = Udp_RM_Joint.six_force[3];
-      udp_sixforce_.force_my = Udp_RM_Joint.six_force[4];
-      udp_sixforce_.force_mz = Udp_RM_Joint.six_force[5];
-      this->Six_Force_Result->publish(udp_sixforce_);
-      udp_zeroforce_.force_fx = Udp_RM_Joint.zero_force[0];
-      udp_zeroforce_.force_fy = Udp_RM_Joint.zero_force[1];
-      udp_zeroforce_.force_fz = Udp_RM_Joint.zero_force[2];
-      udp_zeroforce_.force_mx = Udp_RM_Joint.zero_force[3];
-      udp_zeroforce_.force_my = Udp_RM_Joint.zero_force[4];
-      udp_zeroforce_.force_mz = Udp_RM_Joint.zero_force[5];
+    if (force_sensor_version.load() == 2) {
+      assign_force(udp_zeroforce_, data.force_sensor.zero_force);
       this->Six_Zero_Force_Result->publish(udp_zeroforce_);
     }
+    if (udp_lift_state_g == true) {
+      udp_lift_data_.height = data.liftState.height;
+      udp_lift_data_.pos = data.liftState.pos;
+      udp_lift_data_.current = data.liftState.current;
+      udp_lift_data_.err_flag = data.liftState.err_flag;
+      udp_lift_data_.en_flag = data.liftState.en_flag;
+    }
+    if (udp_expand_state_g == true) {
+      udp_expand_data_.pos = data.expandState.pos;
+      udp_expand_data_.current = data.expandState.current;
+      udp_expand_data_.err_flag = data.expandState.err_flag;
+      udp_expand_data_.joint_id = data.expandState.joint_id;
+      udp_expand_data_.mode = data.expandState.mode;
+    }
+    udp_aloha_data_.io1_state = data.aloha_state.io1_state;
+    udp_aloha_data_.io2_state = data.aloha_state.io2_state;
     if (udp_joint_speed_state_g == true) {
       this->Joint_Speed_Result->publish(udp_joint_speed_);
     }
@@ -3725,20 +3749,19 @@ void UdpPublisherNode::udp_timer_callback()
       this->Expand_State_Result->publish(udp_expand_data_);
     }
     if (udp_arm_current_status_state_g == true) {
-      udp_arm_current_status_.arm_current_status = Udp_RM_Joint.arm_current_status;
+      udp_arm_current_status_.arm_current_status = data.arm_current_status;
       // RCLCPP_INFO (this->get_logger(),"udp publisher arm_current_status is %d\n",udp_arm_current_status_.arm_current_status);
       this->Arm_Current_Status_Result->publish(udp_arm_current_status_);
     }
     if (udp_aloha_state_g == true) {
       this->Aloha_State_Result->publish(udp_aloha_data_);
     }
-    if (Udp_RM_Joint.control_version == 3) {
-      udp_oneforce_.force_fz = Udp_RM_Joint.one_force;
+    if (force_sensor_version == 3) {
+      udp_oneforce_.force_fz = data.force_sensor.force[0];
       this->One_Force_Result->publish(udp_oneforce_);
-      udp_onezeroforce_.force_fz = Udp_RM_Joint.one_zero_force;
+      udp_onezeroforce_.force_fz = data.force_sensor.zero_force[0];
       this->One_Zero_Force_Result->publish(udp_onezeroforce_);
     }
-    publish_udp_joint_timing();
   } else {
     const auto now = std::chrono::steady_clock::now();
     if (now < next_reconnect_attempt_) {
@@ -3783,7 +3806,7 @@ void UdpPublisherNode::heart_timer_callback()
   if (connect_state == 0) {
     connect_state = Rm_Api.rm_get_arm_run_mode(robot_handle, &run_mode);
     if (connect_state != 0) {
-      RCLCPP_INFO(this->get_logger(), "connect_state = %d\n", connect_state);
+      RCLCPP_INFO(this->get_logger(), "connect_state = %d\n", connect_state.load());
       if (connect_state_flag < 10) {
         connect_state = 0;
         connect_state_flag++;
@@ -3882,6 +3905,15 @@ UdpPublisherNode::UdpPublisherNode()
     "rm_driver/udp_expand_state", 10);
   Aloha_State_Result = this->create_publisher<rm_ros_interfaces::msg::Alohastate>(
     "rm_driver/udp_aloha_state", 10);
+
+  try {
+    feedback_threads_[0] = std::thread(&UdpPublisherNode::feedback_loop, this, Channel::Joints);
+    feedback_threads_[1] = std::thread(&UdpPublisherNode::feedback_loop, this, Channel::Force);
+    feedback_threads_[2] = std::thread(&UdpPublisherNode::feedback_loop, this, Channel::Protection);
+  } catch (...) {
+    stop_feedback();
+    throw;
+  }
 }
 
 
@@ -3911,6 +3943,9 @@ RmArm::RmArm()
 
   this->declare_parameter<int>("arm_dof", arm_dof_);
   this->get_parameter<int>("arm_dof", arm_dof_);
+  if (arm_dof_ != 6 && arm_dof_ != 7) {
+    throw std::invalid_argument("UDP feedback requires six or seven joints");
+  }
 
   this->declare_parameter<int>("udp_cycle", udp_cycle_);
   this->get_parameter<int>("udp_cycle", udp_cycle_);
