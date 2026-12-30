@@ -1,0 +1,46 @@
+motor_can_node:
+  ros__parameters:
+    can_interfaces: ["can0"]
+    # motor_ids: [1]
+    motor_ids: [1, 2, 3, 4, 5, 6]
+    motor_types: [RS00, RS00, RS00, RS00, RS00, RS00]
+    # joint_names: [
+    #   link1_joint
+    # ]
+    joint_names: [
+      link1_joint,
+      link2_joint,
+      link3_joint,
+      link4_joint,
+      link5_joint,
+      link6_joint
+    ]
+    joint_directions: [-1, -1, -1, -1, -1, -1]
+    motor_can_mapping: [0, 0, 0, 0, 0, 0]
+    kp_values: [30.0, 30.0, 30.0, 30.0, 30.0, 30.0]
+    kd_values: [2.0, 2.0, 2.0, 2.0, 2.0, 2.0,]
+    # 手动拖动专用 Kd，按 joint_names 排列。RS00 运控帧的编码范围是 0 到 5。
+    teleop_kd_values: [0.36, 0.76, 0.44, 0.18, 0.12, 0.06]
+    pos_limits_min: [-2.9, -3.0, -3.0, -3.0, -3.0, -3.0]
+    pos_limits_max: [2.9, 3.0,  3.0,  3.0,  3.0,  3.0]
+    control_frequency: 200
+    # 默认关闭。确认 URDF、基座重力向量、各轴方向/零偏和力矩上限后再启用。
+    # 以下各轴数组均按 joint_names 排列。模型方向与 joint_directions 分别标定。
+    gravity_compensation_enabled: true
+    gravity_urdf: "/home/likunwei/ws_master_arm/install/rm_ground_master_description/share/rm_ground_master_description/urdf/ground_master.urdf"
+    gravity_in_base_m_s2: [0.0, 0.0, -9.80665]
+    gravity_model_joint_directions: [1, 1, 1, 1, 1, 1]
+    gravity_model_joint_offsets_rad: [0.0, 0.0, 0.0, 0.0, 0.0, 1.57]
+    gravity_torque_limits_nm: [10.0, 10.0, 10.0, 10.0, 10.0, 10.0]
+    gravity_scale: 1.0  # 限幅前的整体重力补偿比例。
+    # 按 joint_names 顺序，J2 采用静态辨识候选值 0.755，J3 保持 0.8，待实机验证。
+    gravity_joint_scales: [1.0, 0.755, 0.8, 1.0, 1.0, 1.0]
+    gravity_ramp_s: 0.0  # 0 表示立即使用全量补偿，正数表示渐入时间（秒）。
+    gravity_feedback_timeout_ms: 50  # 任一轴超过此时长未收到反馈，撤销补偿。
+
+    # RS00 软件预警试验值，仅用于监测，不改变电机控制输出。
+    overload_temperature_levels_c: [65.0, 75.0, 85.0]
+    overload_window_s: 10.0
+    overload_torque_nm: 4.0
+    overload_low_speed_rad_s: 0.1
+    overload_hold_s: 5.0
